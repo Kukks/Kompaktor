@@ -12,6 +12,43 @@ namespace Kompaktor.Tests;
 public class RoundEventTests
 {
     [Fact]
+    public async Task BusyPaymentHandlerDoesNotDelayOtherMessageWaiters()
+    {
+        using var round = new TestRound();
+        var logger = NullLogger.Instance;
+        using var coordinator = new KompaktorRoundOperator(Network.RegTest, new FakeBlockchainBackend(),
+            SecureRandom.Instance, logger);
+        using var inbox = new KompaktorMessagingApi(logger, round, coordinator);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var resume = new ManualResetEventSlim();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+
+        async Task ProcessPayment()
+        {
+            await inbox.WaitForMessage([1], timeout.Token, "payment").ConfigureAwait(false);
+            started.TrySetResult();
+            resume.Wait(timeout.Token);
+        }
+
+        // The xUnit synchronization context would dispatch the continuation off the inbox thread.
+        var processing = await Task.Factory.StartNew(ProcessPayment, CancellationToken.None,
+            TaskCreationOptions.None, TaskScheduler.Default);
+        var next = inbox.WaitForMessage([2], timeout.Token, "acknowledgment");
+        var delivery = Task.Run(() => round.Receive([1, 23]));
+        try
+        {
+            await started.Task.WaitAsync(timeout.Token);
+            await round.Receive([2, 34]).WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(new byte[] { 2, 34 }, await next.WaitAsync(timeout.Token));
+        }
+        finally
+        {
+            resume.Set();
+            await Task.WhenAll(delivery, processing);
+        }
+    }
+
+    [Fact]
     public async Task ConcurrentReadersSeeAllPublishedOutputs()
     {
         using var round = new TestRound();
@@ -79,6 +116,8 @@ public class RoundEventTests
 
     private sealed class TestRound : KompaktorRound
     {
+        public Task Receive(byte[] message) => AddEvent(new KompaktorRoundEventMessage(new MessageRequest(message)));
+
         public Task Publish(KompaktorStatus phase) => AddEvent(new KompaktorRoundEventStatusUpdate(phase));
 
         public Task AddOutput() => AddEvent(new KompaktorRoundEventOutputRegistered(

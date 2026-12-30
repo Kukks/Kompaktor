@@ -75,7 +75,7 @@ public class KompaktorMessagingApi : IKompaktorPeerCommunicationApi
         string reasonToWaitForLog)
     {
         
-        var tcs = new TaskCompletionSource<byte[]>();
+        var tcs = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
         NewMessage += RoundOnNewEvent2;
 
         void RoundOnNewEvent2(object? sender, byte[] msg)
