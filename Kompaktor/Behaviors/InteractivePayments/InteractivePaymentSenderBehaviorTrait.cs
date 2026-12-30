@@ -37,6 +37,9 @@ public class InteractivePaymentSenderBehaviorTrait : KompaktorClientBaseBehavior
 
     private async Task OnStartSigning(object sender)
     {
+        if (_preparingPayments)
+            throw new InvalidOperationException("Payment preparation did not finish.");
+
         Client.DoNotSignKillSwitches.AddOrReplace(this, Committed.Any(flow => !flow.CanSign));
         foreach (var interactivePendingPaymentSenderFlow in Committed)
         {
@@ -52,8 +55,9 @@ public class InteractivePaymentSenderBehaviorTrait : KompaktorClientBaseBehavior
             Committed.All(flow => flow.CanSign));
     }
 
-    public InteractivePendingPaymentSenderFlow[] Committed { get; private set; }
-    private List<PendingPayment> _toFulfill;
+    public InteractivePendingPaymentSenderFlow[] Committed { get; private set; } = [];
+    private List<PendingPayment> _toFulfill = [];
+    private bool _preparingPayments;
 
     /// <summary>
     ///  Check that the previously selected coins and payments were selected and that the payments can be cmmitted to, else use whatever coins were registered and try to fulfill as many othe rpayments as possible
@@ -61,6 +65,8 @@ public class InteractivePaymentSenderBehaviorTrait : KompaktorClientBaseBehavior
     /// <param name="sender"></param>
     private async Task OnFinishedCoinRegistration(object sender)
     {
+        if (_toFulfill.Count == 0) return;
+        _preparingPayments = true;
         var credentials =
             Client!.AvailableCredentialsForTrait(this);
         // Mark all credentials as allocated immediately to prevent receiver trait from consuming them
@@ -201,6 +207,7 @@ public class InteractivePaymentSenderBehaviorTrait : KompaktorClientBaseBehavior
         }
 
         Committed = flows.ToArray();
+        _preparingPayments = false;
         _ = Task.WhenAll(flows.Select(flow => flow.WaitForReadyToSignal(_cts.Token))).ContinueWith(task =>
         {
             Logger.LogInformation("All send flows completed, ready to sign: {0}",
@@ -338,14 +345,13 @@ public class InteractivePaymentSenderBehaviorTrait : KompaktorClientBaseBehavior
             }
             case KompaktorStatus.Completed:
             {
-                var success = Committed.Count(flow => flow.Proof is not null);
-                
-                Logger.LogInformation("Completed sending {0} interactive, {1} manual payments.", success,Committed.Count(flow => flow.CanSign)-success);
-                foreach (var flow in Committed.Where(flow => flow.Proof is not null)
-                        )
-                {
-                    await _outboundPaymentManager.AddProof(flow.Payment.Id, flow.Proof);        
-                }
+                var manual = Committed.Where(flow => flow.RegisteredOutput).Select(flow => flow.Payment.Id).ToArray();
+                if (manual.Length > 0 && Client.GetTransaction() is { } tx)
+                    await _outboundPaymentManager.CompleteOnChain(manual, tx);
+
+                foreach (var flow in Committed.Where(flow => flow.Proof is not null))
+                    await _outboundPaymentManager.AddProof(flow.Payment.Id, flow.Proof!);
+
                 foreach (var flow in Committed.Where(flow => !flow.CanSign))
                 {
                     await _outboundPaymentManager.BreakCommitment(flow.Payment.Id);
@@ -360,6 +366,7 @@ public class InteractivePaymentSenderBehaviorTrait : KompaktorClientBaseBehavior
     {
         Client.StartCoinSelection -= OnStartCoinSelection;
         Client.FinishedCoinRegistration -= OnFinishedCoinRegistration;
+        Client.StartSigning -= OnStartSigning;
         _cts.Cancel();
     }
 }

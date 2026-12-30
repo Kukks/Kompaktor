@@ -11,14 +11,13 @@ public static class TaskUtils
     public static async Task Loop(Func<Task> task, Func<bool> stop, ILogger logger, string name,
         CancellationToken cancellationToken)
     {
+        var backoff = 0;
         while (!stop() && !cancellationToken.IsCancellationRequested)
         {
             try
             {
                 await task();
-                // Randomize polling interval (50-200ms) to prevent timing fingerprinting
-                var jitteredDelay = 50 + Random.Shared.Next(150);
-                await Task.Delay(jitteredDelay, cancellationToken);
+                backoff = 0;
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -27,6 +26,15 @@ public static class TaskUtils
             catch (Exception e)
             {
                 logger.LogException($"Error with loop task: {name}", e);
+                backoff = Math.Min(5000, Math.Max(250, backoff * 2));
+            }
+            try
+            {
+                await Task.Delay(backoff + Random.Shared.Next(50, 200), cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                break;
             }
         }
     }

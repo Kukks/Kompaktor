@@ -70,6 +70,26 @@ public class WalletLifecycleE2ETests
         Assert.StartsWith("bcrt1", address);
     }
 
+    [Theory]
+    [InlineData("p2wpkh", "P2WPKH", "bcrt1q")]
+    [InlineData("p2tr", "P2TR", "bcrt1p")]
+    public async Task Receive_request_returns_one_consistent_address_uri_and_qr(string type, string expectedType, string prefix)
+    {
+        await using var factory = new KompaktorWebFactory();
+        using var client = factory.CreateClient();
+        (await client.PostAsJsonAsync("/api/wallet/create", new { Passphrase = "pw" })).EnsureSuccessStatusCode();
+
+        var query = $"?type={type}&amountSat=321&label=Tea%20shop";
+        var plain = await client.GetFromJsonAsync<JsonElement>("/api/wallet/receive-uri" + query);
+        Assert.False(plain.TryGetProperty("qr", out _));
+        var request = await client.GetFromJsonAsync<JsonElement>("/api/wallet/receive-uri" + query + "&includeQr=true");
+        var address = request.GetProperty("address").GetString();
+        Assert.StartsWith(prefix, address);
+        Assert.Equal(expectedType, request.GetProperty("type").GetString());
+        Assert.Equal($"bitcoin:{address}?amount=0.00000321&label=Tea%20shop", request.GetProperty("uri").GetString());
+        Assert.Equal(await client.GetStringAsync("/api/wallet/receive-qr" + query), request.GetProperty("qr").GetString());
+    }
+
     [Fact]
     public async Task Backup_verification_succeeds_with_correct_answers()
     {
@@ -2680,6 +2700,41 @@ public class WalletLifecycleE2ETests
     }
 
     [Fact]
+    public async Task History_reports_the_wallet_delta_including_change_and_sends_without_change()
+    {
+        await using var factory = new KompaktorWebFactory();
+        using var client = factory.CreateClient();
+        await client.PostAsJsonAsync("/api/wallet/create", new { Passphrase = "pw" });
+
+        var depositId = await SeedUtxoAsync(factory, client, 100_000, 0x84);
+        var changeId = await SeedUtxoAsync(factory, client, 49_000, 0x85);
+        var sendId = new string('a', 64);
+        string changeTxId;
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<WalletDbContext>();
+            var deposit = await db.Utxos.SingleAsync(u => u.Id == depositId);
+            var change = await db.Utxos.SingleAsync(u => u.Id == changeId);
+            changeTxId = change.TxId;
+            deposit.SpentByTxId = changeTxId;
+            change.SpentByTxId = sendId;
+            await db.SaveChangesAsync();
+        }
+
+        var txs = await client.GetFromJsonAsync<JsonElement>("/api/dashboard/transactions");
+        Assert.Equal(3, txs.GetArrayLength());
+        var rows = txs.EnumerateArray().ToDictionary(t => t.GetProperty("txId").GetString()!);
+        Assert.Equal(-51_000, rows[changeTxId].GetProperty("netSats").GetInt64());
+        Assert.Equal(49_000, rows[changeTxId].GetProperty("amountSat").GetInt64());
+        Assert.Equal(-49_000, rows[sendId].GetProperty("netSats").GetInt64());
+        Assert.Equal(JsonValueKind.Null, rows[sendId].GetProperty("confirmedHeight").ValueKind);
+        Assert.Equal(0, rows.Values.Sum(t => t.GetProperty("netSats").GetInt64()));
+
+        var confirmed = await client.GetFromJsonAsync<JsonElement>("/api/dashboard/transactions?confirmed=true");
+        Assert.Equal(2, confirmed.GetArrayLength());
+    }
+
+    [Fact]
     public async Task Transactions_paginates_with_skip_and_take()
     {
         await using var factory = new KompaktorWebFactory();
@@ -3773,9 +3828,11 @@ public class WalletLifecycleE2ETests
         var consolidator = profiles.Single(p => p.GetProperty("name").GetString() == "Consolidator");
         Assert.Equal(25, consolidator.GetProperty("consolidationThreshold").GetInt32());
         Assert.False(consolidator.GetProperty("interactivePaymentsEnabled").GetBoolean());
+        Assert.Contains("queue", consolidator.GetProperty("description").GetString(), StringComparison.OrdinalIgnoreCase);
 
         var privacy = profiles.Single(p => p.GetProperty("name").GetString() == "PrivacyFocused");
         Assert.Equal(60, privacy.GetProperty("selfSendDelaySeconds").GetInt32());
+        Assert.DoesNotContain("delay", privacy.GetProperty("description").GetString(), StringComparison.OrdinalIgnoreCase);
         Assert.True(privacy.GetProperty("interactivePaymentsEnabled").GetBoolean());
     }
 

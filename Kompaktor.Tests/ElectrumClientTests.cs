@@ -8,6 +8,40 @@ namespace Kompaktor.Tests;
 public class ElectrumClientTests
 {
     [Fact]
+    public async Task FirstMessageStartsWithJsonAndDisconnectedRequestsDoNotHang()
+    {
+        using var pair = new StreamPair();
+        using var client = new ElectrumClient(pair.ClientStream);
+        var pending = client.RequestAsync("server.version", ["Kompaktor", "1.4"]);
+        var line = await pair.ReadServerLineAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal('{', line[0]);
+        pair.EndResponses();
+        await Assert.ThrowsAsync<IOException>(() => pending.WaitAsync(TimeSpan.FromSeconds(5)));
+        await Assert.ThrowsAsync<IOException>(() => client.RequestAsync("server.ping", []).WaitAsync(TimeSpan.FromSeconds(5)));
+    }
+
+    [Fact]
+    public async Task Request_preserves_custom_parameters_for_existing_callers()
+    {
+        using var pair = new StreamPair();
+        using var client = new ElectrumClient(pair.ClientStream);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var pending = client.RequestAsync("extension", [6, "tip", new { include_mempool = true }], timeout.Token);
+        var line = await pair.ReadServerLineAsync().WaitAsync(timeout.Token);
+        using var request = JsonDocument.Parse(line);
+        var root = request.RootElement;
+        var parameters = root.GetProperty("params");
+        Assert.Equal("2.0", root.GetProperty("jsonrpc").GetString());
+        Assert.Equal("extension", root.GetProperty("method").GetString());
+        Assert.Equal(6, parameters[0].GetInt32());
+        Assert.Equal("tip", parameters[1].GetString());
+        Assert.True(parameters[2].GetProperty("include_mempool").GetBoolean());
+        var id = root.GetProperty("id").GetInt32();
+        await pair.WriteServerLineAsync(JsonSerializer.Serialize(new { id, result = true }));
+        Assert.True((await pending).GetBoolean());
+    }
+
+    [Fact]
     public async Task SendRequest_CorrelatesResponseById()
     {
         using var pair = new StreamPair();
@@ -156,11 +190,14 @@ internal sealed class StreamPair : IDisposable
     public StreamPair()
     {
         ClientStream = new DuplexPipeStream(_serverToClient.Reader, _clientToServer.Writer);
-        _serverReader = new StreamReader(_clientToServer.Reader.AsStream());
+        _serverReader = new StreamReader(_clientToServer.Reader.AsStream(),
+            new System.Text.UTF8Encoding(false), detectEncodingFromByteOrderMarks: false);
         _serverWriter = new StreamWriter(_serverToClient.Writer.AsStream()) { AutoFlush = true };
     }
 
     public Stream ClientStream { get; }
+
+    public void EndResponses() => _serverToClient.Writer.Complete();
 
     public async Task<string> ReadServerLineAsync() =>
         (await _serverReader.ReadLineAsync())!;

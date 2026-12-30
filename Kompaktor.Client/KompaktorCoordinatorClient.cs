@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Kompaktor.Contracts;
 using Kompaktor.JsonConverters;
 using Kompaktor.Models;
@@ -50,7 +51,14 @@ public class KompaktorCoordinatorClient : IDisposable
             using var response = await _httpClient.GetAsync("/api/rounds", ct);
             response.EnsureSuccessStatusCode();
             var bytes = await response.Content.ReadAsByteArrayAsync(ct);
-            return KompaktorJsonHelper.DeserializeFromBytes<string[]>(bytes) ?? [];
+            using var rounds = JsonDocument.Parse(bytes);
+            return rounds.RootElement.EnumerateArray()
+                .Where(r => r.ValueKind == JsonValueKind.String ||
+                    !r.TryGetProperty("status", out var status) ||
+                    status.GetString() is not (nameof(KompaktorStatus.Completed) or nameof(KompaktorStatus.Failed)))
+                .Select(r => (r.ValueKind == JsonValueKind.String ? r : r.GetProperty("roundId")).GetString()
+                    ?? throw new JsonException("Missing round ID."))
+                .ToArray();
         }, maxRetries: 3, baseDelay: TimeSpan.FromSeconds(1),
             logger: _logger, operationName: "GetActiveRounds", cancellationToken: ct);
     }

@@ -6,6 +6,8 @@ using Kompaktor.Utils;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Console;
 using Microsoft.Extensions.Options;
+using NBitcoin;
+using NBitcoin.BIP322;
 using NBitcoin.Secp256k1;
 using WabiSabi;
 using WabiSabi.CredentialRequesting;
@@ -81,6 +83,56 @@ public class JsonTests
             Assert.Equal(orig, rt);
         foreach (var (orig, rt) in proof.Responses.Zip(rtProof.Responses))
             Assert.Equal(orig, rt);
+    }
+
+    [Fact]
+    public void FullOwnershipProof_RoundTripsFundingInput()
+    {
+        using var key = new Key();
+        var address = key.PubKey.GetAddress(ScriptPubKeyType.Segwit, Network.RegTest);
+        var coin = new Coin(new OutPoint(uint256.One, 0), new TxOut(Money.Satoshis(150_000), address.ScriptPubKey));
+        var psbt = address.CreateBIP322PSBT("round", fundProofOutputs: [coin]).AddCoins(coin).SignWithKeys(key);
+        var signature = (BIP322Signature.Full)BIP322Signature.FromPSBT(psbt, SignatureType.Full);
+        var encoded = KompaktorJsonHelper.SerializeToUtf8Bytes(signature);
+        var decoded = KompaktorJsonHelper.DeserializeFromBytes<BIP322Signature.Full>(encoded)!;
+        Assert.Equal(coin.Outpoint, Assert.Single(decoded.FundProofs).PrevOut);
+        Assert.True(address.VerifyBIP322("round", decoded, [coin]));
+        var trailing = Convert.ToBase64String([.. signature.ToBytes(), 0]);
+        Assert.Throws<JsonException>(() => new SignatureJsonConverter().Create(trailing));
+    }
+
+    [Fact]
+    public void BulletproofCredentials_SurviveCoordinatorTransport()
+    {
+        var random = WabiSabi.Crypto.Randomness.SecureRandom.Instance;
+        var key = new CredentialIssuerSecretKey(random);
+        var range = new BulletproofPlusPlusRangeProof();
+        var issuer = new BulletproofCredentialIssuer(key, range, random, 4_300_000_000_000L, 2);
+        var client = new BulletproofWabiSabiClient(key.ComputeCredentialIssuerParameters(), range, random, 2);
+        var zero = client.CreateRequestForZeroAmount();
+        var initial = client.HandleResponse(issuer.HandleRequest(zero.CredentialsRequest), zero.CredentialsResponseValidation);
+        var mint = client.CreateRequest(new[] { 100_000L }, initial, CancellationToken.None);
+        var wire = KompaktorJsonHelper.SerializeToUtf8Bytes<ICredentialsRequest>(mint.CredentialsRequest);
+        var received = Assert.IsType<BulletproofRealCredentialsRequest>(
+            KompaktorJsonHelper.DeserializeFromBytes<ICredentialsRequest>(wire));
+        Assert.Equal(100_000, received.Delta);
+        Assert.Equal(2, received.Presented.Count());
+        Assert.Equal(2, received.BulletproofRangeProofs.Length);
+        Assert.Equal(wire, KompaktorJsonHelper.SerializeToUtf8Bytes<ICredentialsRequest>(received));
+        var minted = client.HandleResponse(issuer.HandleRequest(received), mint.CredentialsResponseValidation);
+        Assert.Equal(100_000, minted.Sum(c => c.Value));
+    }
+
+    [Theory]
+    [InlineData("null")]
+    [InlineData("[null]")]
+    [InlineData("[\"AA==\"]")]
+    [InlineData("[\"invalid!\"]")]
+    public void InvalidRangeProofs_AreRejected(string ranges)
+    {
+        var json = $$"""{"Requested":[],"Proofs":[],"Presented":[],"Delta":0,"BulletproofRangeProofs":{{ranges}}}""";
+        Assert.Throws<JsonException>(() => KompaktorJsonHelper.DeserializeFromBytes<ICredentialsRequest>(
+            Encoding.UTF8.GetBytes(json)));
     }
 
     [Fact]

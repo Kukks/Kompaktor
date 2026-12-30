@@ -118,7 +118,7 @@ public class WalletPaymentManager : IOutboundPaymentManager, IInboundPaymentMana
         try
         {
             entity = await _db.PendingPayments.FindAsync(pendingPaymentId);
-            if (entity is null || entity.WalletId != _walletId) return;
+            if (entity is null || entity.WalletId != _walletId || entity.Status == "Completed") return;
 
             entity.RetryCount++;
 
@@ -152,6 +152,41 @@ public class WalletPaymentManager : IOutboundPaymentManager, IInboundPaymentMana
         }
     }
 
+    public async Task CompleteOnChain(string[] paymentIds, Transaction transaction)
+    {
+        var completed = new List<PendingPaymentEntity>();
+        var txId = transaction.GetHash().ToString();
+        await _lock.WaitAsync();
+        try
+        {
+            var pending = await _db.PendingPayments.Where(p => p.WalletId == _walletId &&
+                Enumerable.Contains(paymentIds, p.Id) && p.Direction == "Outbound" && p.Status == "Committed" &&
+                (!p.IsInteractive || p.IsUrgent)).ToListAsync();
+            var outputs = transaction.Outputs.ToLookup(o => o.ScriptPubKey, o => o.Value.Satoshi);
+            foreach (var group in pending.GroupBy(p => BitcoinAddress.Create(p.Destination, _network).ScriptPubKey))
+            {
+                // A round can merge multiple payments to the same script into one output.
+                if (outputs[group.Key].Sum() < group.Sum(p => p.AmountSat)) continue;
+                foreach (var payment in group)
+                {
+                    payment.IsInteractive = false;
+                    payment.Status = "Completed";
+                    payment.CompletedAt = DateTimeOffset.UtcNow;
+                    payment.CompletedTxId = txId;
+                    completed.Add(payment);
+                }
+            }
+            await _db.SaveChangesAsync();
+        }
+        finally
+        {
+            _lock.Release();
+        }
+
+        foreach (var payment in completed)
+            await NotifyCompletedAsync(payment);
+    }
+
     public async Task AddProof(string pendingPaymentId, KompaktorOffchainPaymentProof proof)
     {
         await _lock.WaitAsync();
@@ -178,7 +213,11 @@ public class WalletPaymentManager : IOutboundPaymentManager, IInboundPaymentMana
             _lock.Release();
         }
 
-        // Fire webhook for completed payment (outside lock to avoid blocking)
+        await NotifyCompletedAsync(entity);
+    }
+
+    private async Task NotifyCompletedAsync(PendingPaymentEntity entity)
+    {
         try
         {
             var webhookSvc = new PaymentWebhookService(_db, _walletId);
@@ -190,14 +229,23 @@ public class WalletPaymentManager : IOutboundPaymentManager, IInboundPaymentMana
         }
     }
 
+    public static void ValidateRecipient(bool interactive, string? key)
+    {
+        if (!interactive && key == null) return;
+        if (!interactive || key == null || key.Length != 64 || !key.All(Uri.IsHexDigit) ||
+            !ECXOnlyPubKey.TryCreate(Convert.FromHexString(key), out _))
+            throw new ArgumentException("Use a valid Kompaktor payment link for an interactive payment.");
+    }
+
     /// <summary>
     /// Creates a new outbound payment (send to someone via CoinJoin).
     /// </summary>
     public async Task<PendingPaymentEntity> CreateOutboundPaymentAsync(
-        string destination, long amountSat, bool interactive = true, bool urgent = false,
+        string destination, long amountSat, bool interactive = false, bool urgent = false,
         string? label = null, TimeSpan? expiry = null, DateTimeOffset? scheduledAt = null,
-        int? maxRetries = null)
+        int? maxRetries = null, string? kompaktorPubKey = null)
     {
+        ValidateRecipient(interactive, kompaktorPubKey);
         if (amountSat < 546)
             throw new ArgumentException("Amount below dust limit (546 sats)");
 
@@ -214,20 +262,14 @@ public class WalletPaymentManager : IOutboundPaymentManager, IInboundPaymentMana
             AmountSat = amountSat,
             Destination = address.ToString(),
             IsInteractive = interactive,
-            IsUrgent = urgent,
+            KompaktorKeyHex = kompaktorPubKey?.ToUpperInvariant(),
+            IsUrgent = interactive && urgent,
             Label = label,
             Status = isScheduled ? "Scheduled" : "Pending",
             ExpiresAt = expiry.HasValue ? DateTimeOffset.UtcNow + expiry.Value : null,
             ScheduledAt = scheduledAt,
             MaxRetries = maxRetries ?? 10
         };
-
-        // For interactive outbound: generate a protocol key for the sender
-        if (interactive)
-        {
-            var key = ECPrivKey.Create(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
-            entity.KompaktorKeyHex = Convert.ToHexString(key.CreateXOnlyPubKey().ToBytes());
-        }
 
         _db.PendingPayments.Add(entity);
         await _db.SaveChangesAsync();
@@ -236,7 +278,6 @@ public class WalletPaymentManager : IOutboundPaymentManager, IInboundPaymentMana
 
     /// <summary>
     /// Creates a new inbound payment request (receive from someone via CoinJoin).
-    /// Returns the entity including the generated Kompaktor key for the BIP21 URI.
     /// </summary>
     public async Task<PendingPaymentEntity> CreateInboundPaymentAsync(
         long amountSat, string? label = null, TimeSpan? expiry = null)
@@ -246,7 +287,7 @@ public class WalletPaymentManager : IOutboundPaymentManager, IInboundPaymentMana
 
         // Generate a protocol key pair for the receiver
         var privKeyBytes = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
-        var ecPrivKey = ECPrivKey.Create(privKeyBytes);
+        using var ecPrivKey = ECPrivKey.Create(privKeyBytes);
 
         // Get a fresh receive address, auto-extending gap if needed
         var address = await GetOrExtendFreshAddressAsync(isChange: false);

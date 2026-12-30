@@ -138,8 +138,10 @@ public class WalletDbTests : IDisposable
         Assert.Equal("Exchange deposit", addressLabels[0].Text);
     }
 
-    [Fact]
-    public async Task CoinJoinRecorder_RecordsRound_CreatesOutputUtxos()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CoinJoinRecorder_RecordsRound_CreatesOutputUtxos(bool observedBySync)
     {
         var wallet = new WalletEntity { Name = "RecorderTest" };
         var account = new AccountEntity { Purpose = 86, AccountIndex = 0, Wallet = wallet };
@@ -171,12 +173,22 @@ public class WalletDbTests : IDisposable
             NBitcoin.uint256.Parse("aabb000000000000000000000000000000000000000000000000000000000000"), 0)));
         tx.Outputs.Add(new NBitcoin.TxOut(NBitcoin.Money.Satoshis(90_000), script));
 
+        if (observedBySync)
+        {
+            _db.Utxos.Add(new UtxoEntity
+            {
+                TxId = tx.GetHash().ToString(), OutputIndex = 0, AddressId = address.Id,
+                AmountSat = 90_000, ScriptPubKey = script.ToBytes(), ConfirmedHeight = 101, IsFrozen = true
+            });
+            await _db.SaveChangesAsync();
+        }
+
         var recorder = new Kompaktor.Wallet.CoinJoinRecorder(_db, wallet.Id);
         await recorder.RecordRoundAsync(
             "test-round",
             tx,
             [new NBitcoin.OutPoint(NBitcoin.uint256.Parse("aabb000000000000000000000000000000000000000000000000000000000000"), 0)],
-            [script],
+            observedBySync ? [script, script] : [script],
             totalParticipants: 5);
 
         // Verify the coinjoin record
@@ -186,6 +198,7 @@ public class WalletDbTests : IDisposable
         Assert.Equal("Completed", record.Status);
         Assert.Equal("test-round", record.RoundId);
         Assert.Equal(1, record.OurInputCount);
+        Assert.Equal(1, record.OurOutputCount);
         Assert.Equal(5, record.ParticipantCount);
         Assert.Equal(2, record.Participations.Count); // 1 input + 1 output
 
@@ -197,6 +210,9 @@ public class WalletDbTests : IDisposable
         var outputUtxos = _db.Utxos.Where(u => u.TxId == tx.GetHash().ToString()).ToList();
         Assert.Single(outputUtxos);
         Assert.Equal(90_000, outputUtxos[0].AmountSat);
+        Assert.True(outputUtxos[0].IsCoinJoinOutput);
+        Assert.Equal(observedBySync, outputUtxos[0].IsFrozen);
+        Assert.Equal(observedBySync ? 101 : (int?)null, outputUtxos[0].ConfirmedHeight);
     }
 
     [Fact]

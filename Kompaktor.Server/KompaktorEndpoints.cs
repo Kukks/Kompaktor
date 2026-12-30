@@ -1,4 +1,6 @@
 using Kompaktor.Contracts;
+using System.Net.Http.Headers;
+using System.Net.WebSockets;
 using Kompaktor.Credentials;
 using Kompaktor.Errors;
 using Kompaktor.Models;
@@ -12,9 +14,40 @@ public static class KompaktorEndpoints
 {
     public static void MapKompaktorEndpoints(this WebApplication app)
     {
+        app.UseWebSockets();
         var group = app.MapGroup("/api/round/{roundId}")
             .WithTags("Kompaktor Round")
             .RequireRateLimiting("protocol");
+
+        group.MapGet("/connect", async (string roundId, HttpContext ctx, KompaktorRoundManager manager) =>
+        {
+            if (!ctx.WebSockets.IsWebSocketRequest)
+            {
+                ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                return;
+            }
+            var op = manager.GetOperator(roundId);
+            if (op is null || !AuthenticationHeaderValue.TryParse(ctx.Request.Headers.Authorization, out var auth) ||
+                auth.Scheme != "Bearer" || auth.Parameter is not { } secret || !op.Connect(secret))
+            {
+                ctx.Response.StatusCode = StatusCodes.Status403Forbidden;
+                return;
+            }
+            try
+            {
+                using var socket = await ctx.WebSockets.AcceptWebSocketAsync();
+                using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted);
+                var round = op.RoundEventCreated;
+                lifetime.CancelAfter(round.InputTimeout + round.OutputTimeout + round.SigningTimeout);
+                await socket.ReceiveAsync(new Memory<byte>(new byte[1]), lifetime.Token);
+            }
+            catch (OperationCanceledException) { }
+            catch (WebSocketException) { }
+            finally
+            {
+                op.Disconnect(secret);
+            }
+        });
 
         group.MapPost("/pre-register-input", async (string roundId, RegisterInputQuoteRequest request, KompaktorRoundManager manager) =>
         {

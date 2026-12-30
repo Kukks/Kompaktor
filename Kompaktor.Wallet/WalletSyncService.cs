@@ -18,7 +18,7 @@ namespace Kompaktor.Wallet;
 /// Usage:
 /// <code>
 /// var sync = new WalletSyncService(walletDb, blockchain, network);
-/// await sync.FullSyncAsync(walletId, masterKey, ct);
+/// await sync.FullSyncAsync(walletId, ct);
 /// await sync.StartMonitoringAsync(walletId, ct); // Real-time updates
 /// </code>
 /// </summary>
@@ -29,6 +29,8 @@ public class WalletSyncService : IAsyncDisposable
     private readonly Network _network;
     private readonly List<Script> _subscribedScripts = [];
     private CancellationTokenSource? _monitoringCts;
+    private readonly SemaphoreSlim _syncGate = new(1, 1);
+    private string? _monitoredWalletId;
 
     // Tracks in-flight address-notification handlers so StopMonitoringAsync
     // can drain them before the caller disposes the scoped DbContext. Without
@@ -38,6 +40,7 @@ public class WalletSyncService : IAsyncDisposable
     private readonly Lock _pendingHandlersLock = new();
 
     private const int GapLimit = 20;
+    private const string DetectedSpend = "detected-spent";
 
     public WalletSyncService(WalletDbContext db, IBlockchainBackend blockchain, Network network)
     {
@@ -55,6 +58,8 @@ public class WalletSyncService : IAsyncDisposable
     /// Fired when UTXOs are detected as spent.
     /// </summary>
     public event Action<UtxoEntity[]>? UtxosSpent;
+    public event Action? ConfirmationsChanged;
+    public event Action<Exception>? NotificationFailed;
 
     /// <summary>
     /// Number of UTXOs discovered in the last sync.
@@ -65,24 +70,46 @@ public class WalletSyncService : IAsyncDisposable
     /// Performs a full synchronization of all wallet addresses against the blockchain backend.
     /// Discovers new UTXOs and marks spent ones.
     /// </summary>
-    public async Task FullSyncAsync(string walletId, CancellationToken ct = default)
-    {
-        var currentHeight = await _blockchain.GetBlockHeightAsync(ct);
+    public Task FullSyncAsync(string walletId, CancellationToken ct = default) =>
+        SyncAsync(walletId, null, ct);
 
-        var addresses = await _db.Addresses
+    private async Task SyncAsync(string walletId, AddressNotification? notification, CancellationToken ct)
+    {
+        await _syncGate.WaitAsync(ct);
+        try
+        {
+            await SyncAddressesAsync(walletId, notification, ct);
+        }
+        finally
+        {
+            _syncGate.Release();
+        }
+    }
+
+    private async Task SyncAddressesAsync(string walletId, AddressNotification? notification, CancellationToken ct)
+    {
+        var query = _db.Addresses
             .Include(a => a.Account)
             .Include(a => a.Utxos)
-            .Where(a => a.Account.WalletId == walletId)
-            .ToListAsync(ct);
+            .Where(a => a.Account.WalletId == walletId);
+        if (notification is not null)
+        {
+            var script = notification.ScriptPubKey.ToBytes();
+            query = query.Where(a => a.ScriptPubKey == script);
+        }
+        var addresses = await query.ToListAsync(ct);
 
+        var scripts = addresses.ToDictionary(addr => addr.Id, addr => new Script(addr.ScriptPubKey));
+        var snapshot = await _blockchain.GetUtxosForScriptsAsync(scripts.Values, ct);
+        var currentHeight = notification?.Height ?? await _blockchain.GetBlockHeightAsync(ct);
+        var confirmationsChanged = false;
         var newUtxos = new List<UtxoEntity>();
         var spentUtxos = new List<UtxoEntity>();
         var accountsNeedingExtension = new HashSet<int>();
 
         foreach (var addr in addresses)
         {
-            var script = new Script(addr.ScriptPubKey);
-            var backendUtxos = await _blockchain.GetUtxosForScriptAsync(script, ct);
+            var backendUtxos = snapshot[scripts[addr.Id]];
 
             // Track which outpoints the backend reports
             var backendOutpoints = new HashSet<string>(
@@ -121,10 +148,16 @@ public class WalletSyncService : IAsyncDisposable
                         accountsNeedingExtension.Add(addr.AccountId);
                     }
                 }
-                else if (existing.ConfirmedHeight is null && utxoInfo.Confirmations > 0)
+                else
                 {
-                    // Previously unconfirmed, now confirmed
-                    existing.ConfirmedHeight = currentHeight - utxoInfo.Confirmations + 1;
+                    int? height = utxoInfo.Confirmations > 0 ? currentHeight - utxoInfo.Confirmations + 1 : null;
+                    if (existing.SpentByTxId == DetectedSpend)
+                    {
+                        existing.SpentByTxId = null;
+                        newUtxos.Add(existing);
+                    }
+                    confirmationsChanged |= existing.ConfirmedHeight != height;
+                    existing.ConfirmedHeight = height;
                 }
             }
 
@@ -134,9 +167,8 @@ public class WalletSyncService : IAsyncDisposable
                 var key = $"{utxo.TxId}:{utxo.OutputIndex}";
                 if (!backendOutpoints.Contains(key))
                 {
-                    // UTXO was spent — we don't know the spending tx from the UTXO set alone,
-                    // but we know it's gone. Mark with placeholder.
-                    utxo.SpentByTxId = "detected-spent";
+                    utxo.SpentByTxId = notification is not null && notification.TxId != uint256.Zero
+                        ? notification.TxId.ToString() : DetectedSpend;
                     spentUtxos.Add(utxo);
                 }
             }
@@ -150,7 +182,8 @@ public class WalletSyncService : IAsyncDisposable
 
         await _db.SaveChangesAsync(ct);
 
-        LastSyncUtxoCount = newUtxos.Count;
+        if (notification is null) LastSyncUtxoCount = newUtxos.Count;
+        if (confirmationsChanged) ConfirmationsChanged?.Invoke();
 
         if (newUtxos.Count > 0)
             UtxosReceived?.Invoke(newUtxos.ToArray());
@@ -164,6 +197,7 @@ public class WalletSyncService : IAsyncDisposable
     /// </summary>
     public async Task StartMonitoringAsync(string walletId, CancellationToken ct = default)
     {
+        _monitoredWalletId = walletId;
         _monitoringCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
 
         var addresses = await _db.Addresses
@@ -205,7 +239,13 @@ public class WalletSyncService : IAsyncDisposable
 
         // Atomically claim the CTS so we can't race with a second StopMonitoringAsync
         // or with the framework disposing the underlying stoppingToken.
-        var cts = Interlocked.Exchange(ref _monitoringCts, null);
+        CancellationTokenSource? cts;
+        lock (_pendingHandlersLock)
+        {
+            cts = _monitoringCts;
+            _monitoringCts = null;
+            _monitoredWalletId = null;
+        }
         if (cts is not null)
         {
             try { await cts.CancelAsync(); }
@@ -228,91 +268,29 @@ public class WalletSyncService : IAsyncDisposable
 
     private void OnAddressNotified(object? sender, AddressNotification notification)
     {
-        if (_monitoringCts?.IsCancellationRequested == true) return;
-
-        var task = HandleAddressNotifiedAsync(notification);
-        lock (_pendingHandlersLock) _pendingHandlers.Add(task);
-        _ = task.ContinueWith(
-            t => { lock (_pendingHandlersLock) _pendingHandlers.Remove(t); },
-            CancellationToken.None,
-            TaskContinuationOptions.ExecuteSynchronously,
-            TaskScheduler.Default);
+        lock (_pendingHandlersLock)
+        {
+            if (_monitoringCts is not { IsCancellationRequested: false } cts || _monitoredWalletId is null) return;
+            var task = HandleAddressNotifiedAsync(_monitoredWalletId, notification, cts.Token);
+            _pendingHandlers.Add(task);
+            _ = task.ContinueWith(
+                t => { lock (_pendingHandlersLock) _pendingHandlers.Remove(t); },
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
     }
 
-    private async Task HandleAddressNotifiedAsync(AddressNotification notification)
+    private async Task HandleAddressNotifiedAsync(string walletId, AddressNotification notification, CancellationToken ct)
     {
         try
         {
-            var scriptBytes = notification.ScriptPubKey.ToBytes();
-            var address = await _db.Addresses
-                .Include(a => a.Account)
-                .Include(a => a.Utxos)
-                .FirstOrDefaultAsync(a => a.ScriptPubKey == scriptBytes);
-
-            if (address is null) return;
-
-            // Re-query this address's UTXOs from the backend
-            var backendUtxos = await _blockchain.GetUtxosForScriptAsync(notification.ScriptPubKey);
-            var newUtxos = new List<UtxoEntity>();
-
-            var currentHeight = notification.Height
-                ?? await _blockchain.GetBlockHeightAsync();
-
-            foreach (var utxoInfo in backendUtxos)
-            {
-                var txId = utxoInfo.OutPoint.Hash.ToString();
-                var outputIndex = (int)utxoInfo.OutPoint.N;
-
-                if (address.Utxos.Any(u => u.TxId == txId && u.OutputIndex == outputIndex))
-                    continue;
-
-                var entity = new UtxoEntity
-                {
-                    TxId = txId,
-                    OutputIndex = outputIndex,
-                    AddressId = address.Id,
-                    AmountSat = utxoInfo.TxOut.Value.Satoshi,
-                    ScriptPubKey = utxoInfo.TxOut.ScriptPubKey.ToBytes(),
-                    ConfirmedHeight = utxoInfo.Confirmations > 0
-                        ? currentHeight - utxoInfo.Confirmations + 1
-                        : null,
-                    IsCoinBase = utxoInfo.IsCoinBase
-                };
-                _db.Utxos.Add(entity);
-                newUtxos.Add(entity);
-            }
-
-            if (!address.IsUsed && newUtxos.Count > 0)
-            {
-                address.IsUsed = true;
-                await ExtendGapLimitIfNeededAsync(
-                    address.Account.WalletId, address.AccountId);
-            }
-
-            // Detect spent UTXOs
-            var backendOutpoints = new HashSet<string>(
-                backendUtxos.Select(u => $"{u.OutPoint.Hash}:{u.OutPoint.N}"));
-
-            var spentUtxos = new List<UtxoEntity>();
-            foreach (var utxo in address.Utxos.Where(u => u.SpentByTxId is null))
-            {
-                if (!backendOutpoints.Contains($"{utxo.TxId}:{utxo.OutputIndex}"))
-                {
-                    utxo.SpentByTxId = notification.TxId.ToString();
-                    spentUtxos.Add(utxo);
-                }
-            }
-
-            await _db.SaveChangesAsync();
-
-            if (newUtxos.Count > 0)
-                UtxosReceived?.Invoke(newUtxos.ToArray());
-            if (spentUtxos.Count > 0)
-                UtxosSpent?.Invoke(spentUtxos.ToArray());
+            await SyncAsync(walletId, notification, ct);
         }
-        catch
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (Exception ex)
         {
-            // Notification handler — swallow errors to keep monitoring alive
+            NotificationFailed?.Invoke(ex);
         }
     }
 

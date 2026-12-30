@@ -1,4 +1,6 @@
 using System.Net.Http.Headers;
+using System.Collections.Concurrent;
+using System.Net.WebSockets;
 using Kompaktor.Contracts;
 using Kompaktor.Credentials;
 using Kompaktor.Errors;
@@ -15,6 +17,7 @@ public class HttpKompaktorRoundApi : IKompaktorRoundApi, IDisposable
 {
     private readonly HttpClient _httpClient;
     private readonly string _roundId;
+    private readonly ConcurrentDictionary<string, ClientWebSocket> _connections = new();
 
     private static readonly MediaTypeHeaderValue JsonMediaType = new("application/json");
 
@@ -35,12 +38,15 @@ public class HttpKompaktorRoundApi : IKompaktorRoundApi, IDisposable
     /// Fetches all round events since a given checkpoint.
     /// Used by RemoteKompaktorRound to poll for state updates.
     /// </summary>
-    public async Task<KompaktorRoundEvent[]> GetEventsSinceAsync(string? since = null)
+    public Task<KompaktorRoundEvent[]> GetEventsSinceAsync(string? since = null)
+        => GetEventsSinceAsync(since, CancellationToken.None);
+
+    public async Task<KompaktorRoundEvent[]> GetEventsSinceAsync(string? since, CancellationToken ct)
     {
         var url = $"/api/round/{_roundId}/events";
         if (since is not null) url += $"?since={Uri.EscapeDataString(since)}";
 
-        using var response = await _httpClient.GetAsync(url);
+        using var response = await _httpClient.GetAsync(url, ct);
 
         if (!response.IsSuccessStatusCode)
         {
@@ -91,17 +97,37 @@ public class HttpKompaktorRoundApi : IKompaktorRoundApi, IDisposable
         return await PostAsync<RegisterInputRequest, KompaktorRoundEventInputRegistered>($"/api/round/{_roundId}/register-input", request);
     }
 
-    public bool Connect(string secret)
+    public bool Connect(string secret) => ConnectAsync(secret, CancellationToken.None).GetAwaiter().GetResult();
+
+    public async Task<bool> ConnectAsync(string secret, CancellationToken ct)
     {
-        // HTTP clients use WebSocket for persistent connection — not a simple POST.
-        // The WebSocket connection is managed separately by the client.
-        throw new NotSupportedException("Use WebSocket connection instead");
+        var uri = new UriBuilder(new Uri(_httpClient.BaseAddress!, $"/api/round/{_roundId}/connect"))
+        {
+            Scheme = _httpClient.BaseAddress!.Scheme == Uri.UriSchemeHttps ? "wss" : "ws"
+        };
+        var socket = new ClientWebSocket();
+        if (!_connections.TryAdd(secret, socket))
+        {
+            socket.Dispose();
+            return false;
+        }
+        try
+        {
+            socket.Options.SetRequestHeader("Authorization", $"Bearer {secret}");
+            await socket.ConnectAsync(uri.Uri, _httpClient, ct).ConfigureAwait(false);
+            return true;
+        }
+        catch
+        {
+            Disconnect(secret);
+            throw;
+        }
     }
 
     public void Disconnect(string secret)
     {
-        // Disconnection happens when the WebSocket closes.
-        throw new NotSupportedException("Use WebSocket connection instead");
+        if (_connections.TryRemove(secret, out var socket))
+            socket.Dispose();
     }
 
     public async Task<KompaktorRoundCredentialReissuanceResponse> ReissueCredentials(CredentialReissuanceRequest request)
@@ -190,6 +216,8 @@ public class HttpKompaktorRoundApi : IKompaktorRoundApi, IDisposable
 
     public void Dispose()
     {
+        foreach (var secret in _connections.Keys)
+            Disconnect(secret);
         _httpClient.Dispose();
     }
 }

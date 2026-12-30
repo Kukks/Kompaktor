@@ -1,8 +1,12 @@
+using System.Net;
+using System.Net.Sockets;
 using System.Text.Json;
+using Kompaktor.Blockchain;
 using Kompaktor.JsonConverters;
 using Kompaktor.Utils;
 using NBitcoin.Secp256k1;
 using WabiSabi;
+using WabiSabi.CredentialRequesting;
 using WabiSabi.Crypto;
 using WabiSabi.Crypto.Groups;
 using WabiSabi.Crypto.ZeroKnowledge;
@@ -78,6 +82,23 @@ failures += Assert("Proof", () =>
            && proof.Responses.Zip(rt.Responses).All(p => p.First == p.Second);
 });
 
+failures += Assert("Bulletproof credential request", () =>
+{
+    var random = WabiSabi.Crypto.Randomness.SecureRandom.Instance;
+    var key = new CredentialIssuerSecretKey(random);
+    var proofs = new BulletproofPlusPlusRangeProof();
+    var issuer = new BulletproofCredentialIssuer(key, proofs, random, 4_300_000_000_000L, 2);
+    var client = new BulletproofWabiSabiClient(key.ComputeCredentialIssuerParameters(), proofs, random, 2);
+    var zero = client.CreateRequestForZeroAmount();
+    var initial = client.HandleResponse(issuer.HandleRequest(zero.CredentialsRequest), zero.CredentialsResponseValidation);
+    var mint = client.CreateRequest([100_000L], initial, CancellationToken.None);
+    var bytes = KompaktorJsonHelper.SerializeToUtf8Bytes<ICredentialsRequest>(mint.CredentialsRequest);
+    var received = KompaktorJsonHelper.DeserializeFromBytes<ICredentialsRequest>(bytes);
+    if (received is not BulletproofRealCredentialsRequest { BulletproofRangeProofs.Length: 2 }) return false;
+    var issued = client.HandleResponse(issuer.HandleRequest(received), mint.CredentialsResponseValidation);
+    return issued.Sum(c => c.Value) == 100_000;
+});
+
 failures += Assert("ByteSerialization", () =>
 {
     var mac = MAC.FromComponents(new Scalar(99), Generators.G);
@@ -99,6 +120,8 @@ failures += Assert("MacFromBytes", () =>
     return mac.T == rt.T && mac.V == rt.V;
 });
 
+failures += Assert("Electrum JSON-RPC", () => ElectrumRoundTrip().GetAwaiter().GetResult());
+
 if (failures > 0)
 {
     Console.Error.WriteLine($"FAILED: {failures} test(s) failed");
@@ -107,6 +130,37 @@ if (failures > 0)
 
 Console.WriteLine("All NativeAOT serialization tests passed");
 return 0;
+
+static async Task<bool> ElectrumRoundTrip()
+{
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+    using var listener = new TcpListener(IPAddress.Loopback, 0);
+    listener.Start();
+    using var socket = new TcpClient();
+    await socket.ConnectAsync((IPEndPoint)listener.LocalEndpoint, timeout.Token);
+    using var peer = await listener.AcceptTcpClientAsync(timeout.Token);
+    using var client = new ElectrumClient(socket.GetStream());
+    using var reader = new StreamReader(peer.GetStream());
+    using var writer = new StreamWriter(peer.GetStream()) { AutoFlush = true };
+
+    async Task<bool> Check(string method, object[] parameters, string expected)
+    {
+        var pending = client.RequestAsync(method, parameters, timeout.Token);
+        var line = reader.ReadLineAsync(timeout.Token).AsTask();
+        if (await Task.WhenAny(line, pending) == pending) await pending;
+        using var request = JsonDocument.Parse((await line)!);
+        var root = request.RootElement;
+        if (root.GetProperty("jsonrpc").GetString() != "2.0" ||
+            root.GetProperty("method").GetString() != method ||
+            root.GetProperty("params").GetRawText() != expected) return false;
+        var id = root.GetProperty("id").GetInt32();
+        await writer.WriteLineAsync($$"""{"jsonrpc":"2.0","id":{{id}},"result":true}""");
+        return (await pending).GetBoolean();
+    }
+
+    return await Check("server.version", ["Kompaktor", "1.4"], """["Kompaktor","1.4"]""")
+        && await Check("blockchain.estimatefee", [6], "[6]");
+}
 
 static int Assert(string name, Func<bool> test)
 {

@@ -46,35 +46,27 @@ public class SelfSendChangeBehaviorTrait : KompaktorClientBaseBehaviorTrait
             return;
         }
 
+        await Client.OutputRegistrationLock.WaitAsync(_cts.Token);
         try
         {
-            await Client.OutputRegistrationLock.WaitAsync(_cts.Token);
-
-
-            var creds = Client.AvailableCredentials.ExceptBy(reserved, credential => credential.Mac.Serial()).ToArray();
-            var credAmount = creds.Sum(credential => credential.Value);
+            // Registration selects credits by value, so a planned output cannot reserve a specific serial.
+            var available = Client.AvailableCredentials.Sum(c => c.Value);
             var fee = Client.Round.RoundEventCreated.FeeRate;
-            var outAmount = Client.RemainingPlannedOutputs().Sum(txout => txout.EffectiveCost(fee));
-            var outAmount2 = credAmount - outAmount;
+            var planned = Client.RemainingPlannedOutputs().Sum(o => o.EffectiveCost(fee));
+            var change = Money.Satoshis(available) - planned;
 
-            if (!Client.Round.RoundEventCreated.OutputAmount.Contains(outAmount2))
+            if (!Client.Round.RoundEventCreated.OutputAmount.Contains(change))
             {
                 Client.DoNotSignKillSwitches.AddOrReplace(this, false);
                 return;
             }
 
-            var txout = new TxOut(outAmount2, _changeAddressFetcher());
-            txout.Value = txout.EffectiveValue(Client.Round.RoundEventCreated.FeeRate);
-            //adjust the amount
-            if (
-                Client.Round.RoundEventCreated.OutputAmount.Contains(txout.Value))
+            var txout = new TxOut(change, _changeAddressFetcher());
+            txout.Value = txout.EffectiveValue(fee);
+            if (Client.Round.RoundEventCreated.OutputAmount.Contains(txout.Value))
             {
                 Logger.LogInformation($"Adding change output {txout.Value} to the transaction");
                 Client.AllocatedPlannedOutputs.TryAdd(txout, this);
-                foreach (var credential in creds)
-                {
-                    reserved.Add(credential.Mac.Serial());
-                }
             }
 
             Client.DoNotSignKillSwitches.AddOrReplace(this, false);
@@ -84,6 +76,4 @@ public class SelfSendChangeBehaviorTrait : KompaktorClientBaseBehaviorTrait
             Client.OutputRegistrationLock.Release();
         }
     }
-
-    private ConcurrentHashSet<string> reserved = new();
 }

@@ -1,6 +1,10 @@
 using System.Collections.Concurrent;
+using System.Diagnostics.CodeAnalysis;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Text.Json.Serialization.Metadata;
 
 namespace Kompaktor.Blockchain;
 
@@ -10,60 +14,72 @@ namespace Kompaktor.Blockchain;
 /// </summary>
 public class ElectrumClient : IDisposable
 {
+    // Only the untrimmed client accepts arbitrary caller-defined objects as RPC parameters.
+    [FeatureGuard(typeof(RequiresUnreferencedCodeAttribute))]
+    [FeatureGuard(typeof(RequiresDynamicCodeAttribute))]
+    private static bool CanReflect => RuntimeFeature.IsDynamicCodeSupported && JsonSerializer.IsReflectionEnabledByDefault;
+
+    private static readonly JsonTypeInfo RequestType = CanReflect
+        ? JsonSerializerOptions.Default.GetTypeInfo(typeof(ElectrumRequest))
+        : ElectrumJsonContext.Default.ElectrumRequest;
+
     private readonly StreamReader _reader;
     private readonly StreamWriter _writer;
     private readonly ConcurrentDictionary<int, TaskCompletionSource<JsonElement>> _pending = new();
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private int _nextId;
-    private CancellationTokenSource? _readCts;
+    private readonly CancellationTokenSource _readCts = new();
+    private volatile bool _closed;
+    private int _disposed;
+    public bool IsConnected => !_closed;
 
     public event Action<string, JsonElement>? OnNotification;
 
     public ElectrumClient(Stream stream)
     {
         _reader = new StreamReader(stream, Encoding.UTF8);
-        _writer = new StreamWriter(stream, Encoding.UTF8) { AutoFlush = true };
+        _writer = new StreamWriter(stream) { AutoFlush = true, NewLine = "\n" };
         StartReadLoop();
     }
 
     public async Task<JsonElement> RequestAsync(string method, object[] parameters, CancellationToken ct = default)
     {
         var id = Interlocked.Increment(ref _nextId);
+        var request = JsonSerializer.Serialize(new ElectrumRequest("2.0", id, method, parameters), RequestType);
+
         var tcs = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
         _pending[id] = tcs;
-
-        var request = JsonSerializer.Serialize(new
-        {
-            jsonrpc = "2.0",
-            id,
-            method,
-            @params = parameters
-        });
-
-        await _writeLock.WaitAsync(ct);
         try
         {
-            await _writer.WriteLineAsync(request);
+            if (_closed) throw new IOException("Electrum connection closed.");
+            await _writeLock.WaitAsync(ct);
+            try
+            {
+                await _writer.WriteLineAsync(request.AsMemory(), ct);
+            }
+            finally
+            {
+                _writeLock.Release();
+            }
+
+            return await tcs.Task.WaitAsync(ct);
         }
         finally
         {
-            _writeLock.Release();
+            _pending.TryRemove(id, out _);
         }
-
-        using var reg = ct.Register(() => tcs.TrySetCanceled());
-        return await tcs.Task;
     }
 
     private void StartReadLoop()
     {
-        _readCts = new CancellationTokenSource();
+        var token = _readCts.Token;
         _ = Task.Run(async () =>
         {
             try
             {
-                while (!_readCts.Token.IsCancellationRequested)
+                while (!token.IsCancellationRequested)
                 {
-                    var line = await _reader.ReadLineAsync(_readCts.Token);
+                    var line = await _reader.ReadLineAsync(token);
                     if (line is null) break;
 
                     try
@@ -77,11 +93,11 @@ public class ElectrumClient : IDisposable
                             if (_pending.TryRemove(id, out var tcs))
                             {
                                 if (root.TryGetProperty("error", out var error) && error.ValueKind != JsonValueKind.Null)
-                                    tcs.SetException(new ElectrumException(error.ToString()));
+                                    tcs.TrySetException(new ElectrumException(error.ToString()));
                                 else if (root.TryGetProperty("result", out var result))
-                                    tcs.SetResult(result.Clone());
+                                    tcs.TrySetResult(result.Clone());
                                 else
-                                    tcs.SetResult(default);
+                                    tcs.TrySetResult(default);
                             }
                         }
                         else if (root.TryGetProperty("method", out var methodProp))
@@ -101,20 +117,35 @@ public class ElectrumClient : IDisposable
             }
             catch (OperationCanceledException) { }
             catch (IOException) { }
+            finally
+            {
+                _closed = true;
+                foreach (var request in _pending.Values)
+                    request.TrySetException(new IOException("Electrum connection closed."));
+            }
         });
     }
 
     public void Dispose()
     {
-        _readCts?.Cancel();
-        _readCts?.Dispose();
-        _writeLock.Dispose();
-
-        foreach (var kvp in _pending)
-            kvp.Value.TrySetCanceled();
-        _pending.Clear();
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        _closed = true;
+        foreach (var request in _pending.Values)
+            request.TrySetCanceled();
+        _readCts.Cancel();
+        _readCts.Dispose();
     }
 }
+
+internal sealed record ElectrumRequest(string jsonrpc, int id, string method, object[] @params);
+
+[JsonSerializable(typeof(ElectrumRequest))]
+[JsonSerializable(typeof(string))]
+[JsonSerializable(typeof(int))]
+[JsonSerializable(typeof(bool))]
+[JsonSerializable(typeof(long))]
+[JsonSerializable(typeof(JsonElement))]
+internal partial class ElectrumJsonContext : JsonSerializerContext { }
 
 public class ElectrumException : Exception
 {

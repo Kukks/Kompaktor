@@ -35,11 +35,12 @@ var coordinatorOptions = builder.Configuration
 
 // Network
 var networkStr = builder.Configuration["Bitcoin:Network"] ?? "regtest";
-var network = networkStr switch
+var network = networkStr.Trim().ToLowerInvariant() switch
 {
     "mainnet" or "main" => Network.Main,
     "testnet" => Network.TestNet,
-    _ => Network.RegTest
+    "regtest" => Network.RegTest,
+    _ => throw new InvalidOperationException("Set Bitcoin:Network to main, testnet or regtest.")
 };
 
 // Blockchain backend
@@ -67,7 +68,7 @@ else if (electrumServers is { Count: 1 })
         UseSsl = server.UseSsl
     });
 }
-else if (electrumHost is not null)
+else if (!string.IsNullOrWhiteSpace(electrumHost))
 {
     var electrumPort = int.Parse(builder.Configuration["Electrum:Port"] ?? "50001");
     var electrumSsl = bool.Parse(builder.Configuration["Electrum:UseSsl"] ?? "false");
@@ -80,11 +81,16 @@ else if (electrumHost is not null)
 }
 else
 {
+    blockchain = CreateCoreBackend();
+}
+
+BitcoinCoreBackend CreateCoreBackend()
+{
     var rpcUri = builder.Configuration["Bitcoin:RpcUri"] ?? "http://localhost:53782";
     var rpcUser = builder.Configuration["Bitcoin:RpcUser"] ?? "ceiwHEbqWI83";
     var rpcPassword = builder.Configuration["Bitcoin:RpcPassword"] ?? "DwubwWsoo3";
     var rpcClient = new RPCClient($"{rpcUser}:{rpcPassword}", rpcUri, network);
-    blockchain = new BitcoinCoreBackend(rpcClient);
+    return new BitcoinCoreBackend(rpcClient);
 }
 
 // Wallet database — resolve path lazily so test-time config overrides apply
@@ -129,14 +135,16 @@ var random = network == Network.RegTest ? new InsecureRandom() : (WasabiRandom)S
 builder.Services.AddSingleton(coordinatorOptions);
 builder.Services.AddSingleton(new KompaktorPrison());
 builder.Services.AddSingleton(blockchain);
+if (blockchain is not BitcoinCoreBackend && !string.IsNullOrWhiteSpace(builder.Configuration["Bitcoin:RpcUri"]))
+    builder.Services.AddKeyedSingleton<IBlockchainBackend>("coordinator", (_, _) => CreateCoreBackend());
 builder.Services.AddSingleton(new ScoringOptions());
 builder.Services.AddSingleton<KompaktorRoundManager>(sp =>
     new KompaktorRoundManager(
         network,
-        blockchain,
+        sp.GetKeyedService<IBlockchainBackend>("coordinator") ?? sp.GetRequiredService<IBlockchainBackend>(),
         random,
         sp.GetRequiredService<ILoggerFactory>(),
-        coordinatorOptions,
+        sp.GetRequiredService<KompaktorCoordinatorOptions>(),
         sp.GetRequiredService<KompaktorPrison>(),
         signingKey));
 builder.Services.AddSingleton<IRoundSchedulingPolicy>(new DemandAdaptiveSchedulingPolicy());
@@ -161,7 +169,18 @@ using (var scope = app.Services.CreateScope())
 }
 
 // Connect blockchain (resolve from DI so tests can swap the backend)
-await app.Services.GetRequiredService<IBlockchainBackend>().ConnectAsync();
+var walletBackend = app.Services.GetRequiredService<IBlockchainBackend>();
+var coordinatorBackend = app.Services.GetKeyedService<IBlockchainBackend>("coordinator");
+if (coordinatorBackend is not null)
+    await coordinatorBackend.ConnectAsync();
+try
+{
+    await walletBackend.ConnectAsync();
+}
+catch (Exception ex) when (coordinatorBackend is not null && walletBackend is ElectrumBackend or MultiServerBackend)
+{
+    app.Logger.LogWarning(ex, "Electrum unavailable. The wallet will retry while the coordinator uses Bitcoin Core");
+}
 
 app.UseRateLimiter();
 
@@ -172,6 +191,8 @@ app.UseStaticFiles();
 app.MapKompaktorEndpoints();
 
 // Map wallet dashboard API
+app.MapGet("/api/dashboard/flow", WalletFlow.GetAsync).WithTags("Dashboard");
+
 app.MapGet("/api/dashboard/summary", async (
     WalletDbContext db, IPriceService prices, string? fiat, CancellationToken ct) =>
 {
@@ -438,7 +459,7 @@ app.MapGet("/api/dashboard/privacy-summary", async (WalletDbContext db) =>
 app.MapGet("/api/dashboard/coinjoins", async (WalletDbContext db) =>
 {
     // SQLite's EF Core provider can't ORDER BY DateTimeOffset — pull then sort in memory.
-    var records = (await db.CoinJoinRecords.ToListAsync())
+    var records = (await db.CoinJoinRecords.WithWalletCounts().ToListAsync())
         .OrderByDescending(r => r.CreatedAt)
         .Take(50)
         .Select(r =>
@@ -640,27 +661,14 @@ app.MapGet("/api/dashboard/transactions", async (
     var pageSize = Math.Clamp(take ?? 100, 1, 500);
     var pageSkip = Math.Max(skip ?? 0, 0);
 
-    var baseQuery = db.Utxos
-        .Where(u => u.Address.Account.WalletId == wallet.Id);
+    var activity = WalletActivity.Query(db, wallet.Id);
+    if (confirmed is not null)
+        activity = activity.Where(t => t.Height.HasValue == confirmed.Value);
 
-    if (confirmed == true)
-        baseQuery = baseQuery.Where(u => u.ConfirmedHeight != null);
-    else if (confirmed == false)
-        baseQuery = baseQuery.Where(u => u.ConfirmedHeight == null);
-
-    // Paginate at the transaction level, not the UTXO level, so a tx with
-    // many outputs doesn't crowd out other txs from the page.
-    var txGroups = await baseQuery
-        .GroupBy(u => u.TxId)
-        .Select(g => new
-        {
-            TxId = g.Key,
-            AmountSat = g.Sum(u => u.AmountSat),
-            MaxHeight = g.Max(u => u.ConfirmedHeight),
-            AnySpent = g.Any(u => u.SpentByTxId != null),
-            UtxoCount = g.Count()
-        })
-        .OrderByDescending(x => x.MaxHeight)
+    var txGroups = await activity
+        .OrderBy(t => t.Height.HasValue)
+        .ThenByDescending(t => t.Height)
+        .ThenBy(t => t.TxId)
         .Skip(pageSkip)
         .Take(pageSize)
         .ToListAsync();
@@ -678,12 +686,16 @@ app.MapGet("/api/dashboard/transactions", async (
     return Results.Ok(txGroups.Select(g => new
     {
         txId = g.TxId,
-        amountSat = g.AmountSat,
-        amountBtc = g.AmountSat / 100_000_000.0,
-        confirmedHeight = g.MaxHeight,
+        amountSat = g.ReceivedSats,
+        amountBtc = g.ReceivedSats / 100_000_000.0,
+        confirmedHeight = g.Height,
         isSpent = g.AnySpent,
-        utxoCount = g.UtxoCount,
-        type = g.AnySpent ? "spent" : "received",
+        utxoCount = g.OutputCount,
+        type = g.AnySpent || g.OutputCount == 0 ? "spent" : "received",
+        g.InputCount,
+        g.SpentSats,
+        g.NetSats,
+        g.IsCoinJoin,
         notes = notesByTxId.TryGetValue(g.TxId, out var n) ? n : []
     }));
 }).WithTags("Dashboard");
@@ -727,6 +739,7 @@ app.MapGet("/api/dashboard/transactions/{txId}", async (string txId, WalletDbCon
 
     var coinjoin = await db.CoinJoinRecords
         .Where(c => c.TransactionId == txId)
+        .WithWalletCounts()
         .Select(c => new { c.Id, c.RoundId, c.Status, c.OurInputCount, c.TotalInputCount, c.OurOutputCount, c.TotalOutputCount, c.ParticipantCount })
         .FirstOrDefaultAsync();
 
@@ -741,7 +754,7 @@ app.MapGet("/api/dashboard/transactions/{txId}", async (string txId, WalletDbCon
         netSats,
         receivedSats,
         spentSats,
-        confirmedHeight = received.FirstOrDefault()?.ConfirmedHeight ?? spent.FirstOrDefault()?.ConfirmedHeight ?? 0,
+        confirmedHeight = received.FirstOrDefault()?.ConfirmedHeight ?? 0,
         coinjoin,
         notes = txNotes,
         receivedOutputs = received.Select(u => new
@@ -776,25 +789,11 @@ app.MapGet("/api/dashboard/transactions/export", async (WalletDbContext db) =>
         return Results.Text("TxId,Direction,ReceivedSats,SpentSats,NetSats,ReceivedBtc,SpentBtc,NetBtc,ConfirmedHeight,IsCoinJoin,Notes\n",
             "text/csv", System.Text.Encoding.UTF8);
 
-    var utxos = await db.Utxos
-        .Include(u => u.Address).ThenInclude(a => a.Account)
-        .Where(u => u.Address.Account.WalletId == wallet.Id)
+    var rows = await WalletActivity.Query(db, wallet.Id)
+        .OrderByDescending(t => t.Height)
+        .ThenBy(t => t.TxId)
         .ToListAsync();
-
-    var allTxIds = new HashSet<string>();
-    foreach (var u in utxos)
-    {
-        allTxIds.Add(u.TxId);
-        if (u.SpentByTxId is not null) allTxIds.Add(u.SpentByTxId);
-    }
-
-    var coinjoinTxIds = (await db.CoinJoinRecords
-            .Where(c => c.TransactionId != null && allTxIds.Contains(c.TransactionId))
-            .Select(c => c.TransactionId!)
-            .ToListAsync())
-        .ToHashSet();
-
-    var allTxIdsAsStrings = allTxIds.ToList();
+    var allTxIdsAsStrings = rows.Select(t => t.TxId).ToList();
     var notesByTxId = (await db.Labels
             .Where(l => l.EntityType == "Transaction" && allTxIdsAsStrings.Contains(l.EntityId))
             .ToListAsync())
@@ -804,36 +803,12 @@ app.MapGet("/api/dashboard/transactions/export", async (WalletDbContext db) =>
     var csv = new System.Text.StringBuilder();
     csv.AppendLine("TxId,Direction,ReceivedSats,SpentSats,NetSats,ReceivedBtc,SpentBtc,NetBtc,ConfirmedHeight,IsCoinJoin,Notes");
 
-    // Sort txids by the best "time" signal we have — max confirmed height of any
-    // touched UTXO. Unconfirmed (null height) sort last as 0.
-    var rows = allTxIds
-        .Select(txId =>
-        {
-            var received = utxos.Where(u => u.TxId == txId).Sum(u => u.AmountSat);
-            var spent = utxos.Where(u => u.SpentByTxId == txId).Sum(u => u.AmountSat);
-            var net = received - spent;
-            var direction = (received, spent) switch
-            {
-                ( > 0, > 0) => "self",
-                ( > 0, 0) => "received",
-                (0, > 0) => "sent",
-                _ => "unknown"
-            };
-            var height = utxos
-                .Where(u => u.TxId == txId || u.SpentByTxId == txId)
-                .Max(u => u.ConfirmedHeight) ?? 0;
-            var isCoinJoin = coinjoinTxIds.Contains(txId);
-            var notes = notesByTxId.GetValueOrDefault(txId, "").Replace("\"", "\"\"");
-            return (txId, direction, received, spent, net, height, isCoinJoin, notes);
-        })
-        .OrderByDescending(r => r.height)
-        .ThenBy(r => r.txId);
-
-    foreach (var r in rows)
+    foreach (var row in rows)
     {
-        csv.AppendLine($"{r.txId},{r.direction},{r.received},{r.spent},{r.net}," +
-                       $"{r.received / 100_000_000.0:F8},{r.spent / 100_000_000.0:F8},{r.net / 100_000_000.0:F8}," +
-                       $"{r.height},{(r.isCoinJoin ? "true" : "false")},\"{r.notes}\"");
+        var direction = row.InputCount == 0 ? "received" : row.OutputCount == 0 ? "sent" : "self";
+        var notes = notesByTxId.GetValueOrDefault(row.TxId, "").Replace("\"", "\"\"");
+        csv.AppendLine(FormattableString.Invariant(
+            $"{row.TxId},{direction},{row.ReceivedSats},{row.SpentSats},{row.NetSats},{row.ReceivedSats / 100_000_000m:F8},{row.SpentSats / 100_000_000m:F8},{row.NetSats / 100_000_000m:F8},{row.Height ?? 0},{(row.IsCoinJoin ? "true" : "false")},\"{notes}\""));
     }
 
     return Results.Text(csv.ToString(), "text/csv", System.Text.Encoding.UTF8);
@@ -2362,7 +2337,7 @@ app.MapGet("/api/wallet/behavior-traits/{profileName?}", async (string? profileN
         new
         {
             name = "SelfSendChangeBehaviorTrait",
-            purpose = "Delays re-mixing of coinjoin change so it does not immediately reattach to the parent round",
+            purpose = "Returns remaining value to a wallet change output. The configured delay is currently unused.",
             config = new { delaySeconds = spec.SelfSendDelaySeconds }
         }
     };
@@ -2372,7 +2347,7 @@ app.MapGet("/api/wallet/behavior-traits/{profileName?}", async (string? profileN
         traits.Add(new
         {
             name = "InteractivePaymentSenderBehaviorTrait",
-            purpose = "Opts queued outgoing payments into coinjoin rounds via peer credential transfer",
+            purpose = "Includes queued standard and interactive payments in CoinJoin rounds",
             config = new { }
         });
         traits.Add(new
@@ -2447,9 +2422,7 @@ app.MapGet("/api/wallet/behavior-traits-diff", (HttpContext ctx, WalletDbContext
                 attribute = "SelfSendDelaySeconds",
                 from = from.SelfSendDelaySeconds,
                 to = to.SelfSendDelaySeconds,
-                impact = to.SelfSendDelaySeconds > from.SelfSendDelaySeconds
-                    ? "Change outputs take longer to re-enter mixing — harder to link change back to parent round"
-                    : "Change outputs re-enter mixing sooner — faster reuse but easier to correlate"
+                impact = "This setting has no effect on change timing in the current client."
             });
         if (from.InteractivePaymentsEnabled != to.InteractivePaymentsEnabled)
             changes.Add(new
@@ -2459,7 +2432,7 @@ app.MapGet("/api/wallet/behavior-traits-diff", (HttpContext ctx, WalletDbContext
                 to = to.InteractivePaymentsEnabled,
                 impact = to.InteractivePaymentsEnabled
                     ? "Coinjoin rounds will now accept your queued outgoing payments and incoming peer payments"
-                    : "Interactive payments disabled — queued outgoing peer-to-peer transfers will not use coinjoin rounds"
+                    : "Standard and interactive payments will stay in the queue."
             });
 
         var added = new List<object>();
@@ -2648,23 +2621,25 @@ app.MapGet("/api/wallet/receive-qr", async (
     var btcAddress = script.GetDestinationAddress(network);
     var bip21 = BuildBip21Uri(btcAddress!.ToString(), amountSat, amount, label, message);
 
-    using var qrGenerator = new QRCodeGenerator();
-    var qrData = qrGenerator.CreateQrCode(bip21, QRCodeGenerator.ECCLevel.M);
-    var svgQr = new SvgQRCode(qrData);
-    var svg = svgQr.GetGraphic(4, "#e6edf3", "#0d1117", false);
-
-    return Results.Content(svg, "image/svg+xml");
+    return Results.Content(RenderReceiveQr(bip21), "image/svg+xml");
 }).WithTags("Wallet");
 
-// Returns just the BIP-21 URI for a receive address — handy for copy-to-clipboard
-// and for embedding in Lightning-style payment flows that want the raw string.
+static string RenderReceiveQr(string uri)
+{
+    using var generator = new QRCodeGenerator();
+    using var data = generator.CreateQrCode(uri, QRCodeGenerator.ECCLevel.M);
+    using var qr = new SvgQRCode(data);
+    return qr.GetGraphic(4, "#0b2725", "#ffffff", true);
+}
+
 app.MapGet("/api/wallet/receive-uri", async (
     WalletDbContext db,
     long? amountSat = null,
     decimal? amount = null,
     string? label = null,
     string? message = null,
-    string? type = null) =>
+    string? type = null,
+    bool includeQr = false) =>
 {
     var wallet = await db.Wallets.FirstOrDefaultAsync();
     if (wallet is null) return Results.BadRequest("No wallet found");
@@ -2694,6 +2669,14 @@ app.MapGet("/api/wallet/receive-uri", async (
     var btcAddress = script.GetDestinationAddress(network);
     var uri = BuildBip21Uri(btcAddress!.ToString(), amountSat, amount, label, message);
 
+    if (includeQr)
+        return Results.Ok(new
+        {
+            address = btcAddress.ToString(), uri, qr = RenderReceiveQr(uri),
+            keyPath = address.KeyPath,
+            type = address.Account.Purpose == 86 ? "P2TR" : "P2WPKH"
+        });
+
     return Results.Ok(new { address = btcAddress.ToString(), uri });
 }).WithTags("Wallet");
 
@@ -2702,9 +2685,9 @@ static string BuildBip21Uri(string address, long? amountSat, decimal? amount, st
     var parts = new List<string>();
     // amountSat wins if both are given — avoids ambiguity from mixing units.
     if (amountSat.HasValue && amountSat.Value > 0)
-        parts.Add($"amount={amountSat.Value / 100_000_000m:0.########}");
+        parts.Add(FormattableString.Invariant($"amount={amountSat.Value / 100_000_000m:0.########}"));
     else if (amount.HasValue && amount.Value > 0)
-        parts.Add($"amount={amount.Value:0.########}");
+        parts.Add(FormattableString.Invariant($"amount={amount.Value:0.########}"));
     if (!string.IsNullOrWhiteSpace(label))
         parts.Add($"label={Uri.EscapeDataString(label)}");
     if (!string.IsNullOrWhiteSpace(message))
@@ -2935,21 +2918,27 @@ app.MapPost("/api/wallet/restore", async (WalletDbContext db, HttpContext ctx, D
 // Coordinator stats for dashboard
 app.MapGet("/api/coordinator/stats", (KompaktorRoundManager manager, KompaktorRoundOrchestrator orchestrator) =>
 {
-    var activeRounds = manager.GetActiveRoundOperators();
+    var activeRounds = manager.GetActiveRoundOperators()
+        .Where(r => r.Status is not (KompaktorStatus.Completed or KompaktorStatus.Failed));
     var demand = orchestrator.DemandTracker;
 
-    var roundDetails = activeRounds.Select(r => new
+    var roundDetails = activeRounds.Select(r =>
     {
-        roundId = r.RoundEventCreated.RoundId,
-        status = r.Status.ToString(),
-        inputCount = r.Inputs.Count,
-        outputCount = r.Outputs.Count,
-        signatureCount = r.SignatureCount,
-        maxInputs = r.RoundEventCreated.InputCount.Max,
-        fillPercent = r.RoundEventCreated.InputCount.Max > 0
-            ? Math.Round(100.0 * r.Inputs.Count / r.RoundEventCreated.InputCount.Max, 1)
-            : 0,
-        isBlameRound = r.RoundEventCreated.IsBlameRound
+        var flow = RoundFlow.Read(r);
+        return new
+        {
+            roundId = r.RoundEventCreated.RoundId,
+            status = r.Status.ToString(),
+            inputCount = flow.InputCount,
+            outputCount = flow.OutputCount,
+            flow,
+            signatureCount = flow.SignatureCount,
+            maxInputs = r.RoundEventCreated.InputCount.Max,
+            fillPercent = r.RoundEventCreated.InputCount.Max > 0
+                ? Math.Round(100.0 * flow.InputCount / r.RoundEventCreated.InputCount.Max, 1)
+                : 0,
+            isBlameRound = r.RoundEventCreated.IsBlameRound
+        };
     }).ToList();
 
     return Results.Ok(new
@@ -3353,7 +3342,7 @@ app.MapPost("/api/payments/send", async (WalletDbContext db, HttpContext ctx, Da
         var manager = new WalletPaymentManager(db, wallet.Id, network);
         var expiry = body.ExpiryMinutes.HasValue ? TimeSpan.FromMinutes(body.ExpiryMinutes.Value) : (TimeSpan?)null;
         var entity = await manager.CreateOutboundPaymentAsync(
-            body.Destination, body.AmountSat, body.Interactive, body.Urgent, body.Label, expiry, body.ScheduledAt, body.MaxRetries);
+            body.Destination, body.AmountSat, body.Interactive, body.Urgent, body.Label, expiry, body.ScheduledAt, body.MaxRetries, body.KompaktorPubKey);
 
         bus.Publish("payments");
         return Results.Ok(new
@@ -3387,19 +3376,25 @@ app.MapPost("/api/payments/batch-send", async (WalletDbContext db, HttpContext c
     {
         if (string.IsNullOrWhiteSpace(item.Destination) || item.AmountSat <= 0)
             return Results.BadRequest($"Invalid entry: destination and amount required for all items");
-        try { BitcoinAddress.Create(item.Destination, network); }
-        catch { return Results.BadRequest($"Invalid Bitcoin address: {item.Destination}"); }
+        try
+        {
+            BitcoinAddress.Create(item.Destination, network);
+            WalletPaymentManager.ValidateRecipient(item.Interactive, item.KompaktorPubKey);
+        }
+        catch (ArgumentException ex) { return Results.BadRequest(ex.Message); }
+        catch (FormatException) { return Results.BadRequest($"Invalid Bitcoin address: {item.Destination}"); }
     }
 
     var manager = new WalletPaymentManager(db, wallet.Id, network);
     var created = new List<object>();
+    await using var transaction = await db.Database.BeginTransactionAsync(ctx.RequestAborted);
     try
     {
         foreach (var item in items)
         {
             var expiry = item.ExpiryMinutes.HasValue ? TimeSpan.FromMinutes(item.ExpiryMinutes.Value) : (TimeSpan?)null;
             var entity = await manager.CreateOutboundPaymentAsync(
-                item.Destination, item.AmountSat, item.Interactive, item.Urgent, item.Label, expiry, item.ScheduledAt, item.MaxRetries);
+                item.Destination, item.AmountSat, item.Interactive, item.Urgent, item.Label, expiry, item.ScheduledAt, item.MaxRetries, item.KompaktorPubKey);
             created.Add(new
             {
                 entity.Id, entity.Direction, entity.AmountSat,
@@ -3413,6 +3408,7 @@ app.MapPost("/api/payments/batch-send", async (WalletDbContext db, HttpContext c
         return Results.BadRequest(ex.Message);
     }
 
+    await transaction.CommitAsync(ctx.RequestAborted);
     bus.Publish("payments");
     return Results.Ok(new { count = created.Count, payments = created });
 }).WithTags("Payments");
@@ -3432,11 +3428,7 @@ app.MapPost("/api/payments/receive", async (WalletDbContext db, HttpContext ctx,
         var recvExpiry = body.ExpiryMinutes.HasValue ? TimeSpan.FromMinutes(body.ExpiryMinutes.Value) : (TimeSpan?)null;
         var entity = await manager.CreateInboundPaymentAsync(body.AmountSat, body.Label, recvExpiry);
 
-        // Build BIP21 URI with Kompaktor extension parameter
-        var bip21 = $"bitcoin:{entity.Destination}?amount={entity.AmountSat / 100_000_000.0:F8}";
-        if (entity.KompaktorKeyHex is not null)
-            bip21 += $"&kompaktor={entity.KompaktorKeyHex.ToLower()}";
-
+        var (bip21, publicKey) = PaymentLink(entity);
         bus.Publish("payments");
         return Results.Ok(new
         {
@@ -3444,7 +3436,7 @@ app.MapPost("/api/payments/receive", async (WalletDbContext db, HttpContext ctx,
             amountBtc = entity.AmountSat / 100_000_000.0,
             entity.Destination, entity.Status, entity.IsInteractive,
             bip21Uri = bip21,
-            kompaktorKey = entity.KompaktorKeyHex,
+            kompaktorKey = publicKey,
             entity.Label, entity.CreatedAt
         });
     }
@@ -3671,19 +3663,31 @@ app.MapPatch("/api/payments/{paymentId}", async (
     });
 }).WithTags("Payments");
 
+static (string Uri, string? PublicKey) PaymentLink(PendingPaymentEntity payment)
+{
+    var uri = FormattableString.Invariant($"bitcoin:{payment.Destination}?amount={payment.AmountSat / 100_000_000m:F8}");
+    if (!payment.IsInteractive || payment.KompaktorKeyHex == null)
+        return (uri, null);
+
+    var key = payment.KompaktorKeyHex;
+    if (payment.Direction == "Inbound")
+    {
+        using var receiver = ECPrivKey.Create(Convert.FromHexString(key));
+        key = Convert.ToHexString(receiver.CreateXOnlyPubKey().ToBytes());
+    }
+    return ($"{uri}&kompaktor={key.ToLowerInvariant()}", key);
+}
+
 app.MapGet("/api/payments/{paymentId}/qr", async (string paymentId, WalletDbContext db) =>
 {
     var entity = await db.PendingPayments.FindAsync(paymentId);
     if (entity is null) return Results.NotFound();
 
-    var bip21 = $"bitcoin:{entity.Destination}?amount={entity.AmountSat / 100_000_000.0:F8}";
-    if (entity.IsInteractive && entity.KompaktorKeyHex is not null)
-        bip21 += $"&kompaktor={entity.KompaktorKeyHex.ToLower()}";
-
+    var (bip21, _) = PaymentLink(entity);
     using var qrGenerator = new QRCodeGenerator();
     var qrData = qrGenerator.CreateQrCode(bip21, QRCodeGenerator.ECCLevel.M);
     var svgQr = new SvgQRCode(qrData);
-    var svg = svgQr.GetGraphic(4, "#e6edf3", "#0d1117", false);
+    var svg = svgQr.GetGraphic(4, "#071625", "#ffffff", true);
 
     return Results.Content(svg, "image/svg+xml");
 }).WithTags("Payments");
@@ -4535,7 +4539,7 @@ app.MapDelete("/api/address-book/{entryId}", async (int entryId, WalletDbContext
 }).WithTags("AddressBook");
 
 // Send (sign + broadcast) a planned transaction
-app.MapPost("/api/dashboard/send", async (WalletDbContext db, IBlockchainBackend chain, HttpContext ctx, DashboardEventBus bus) =>
+app.MapPost("/api/dashboard/send", async (WalletDbContext db, IBlockchainBackend chain, HttpContext ctx, DashboardEventBus bus, WalletSyncBackgroundService sync) =>
 {
     var wallet = await db.Wallets.FirstOrDefaultAsync();
     if (wallet is null) return Results.BadRequest("No wallet found");
@@ -4599,6 +4603,7 @@ app.MapPost("/api/dashboard/send", async (WalletDbContext db, IBlockchainBackend
         }
         await db.SaveChangesAsync();
 
+        if (sync.UsesPolling) sync.TriggerResync();
         bus.Publish("utxos");
         bus.Publish("wallet");
 
@@ -4670,7 +4675,7 @@ app.MapPost("/api/dashboard/export-psbt", async (WalletDbContext db, HttpContext
 }).WithTags("Dashboard");
 
 // Broadcast a signed PSBT
-app.MapPost("/api/dashboard/broadcast-psbt", async (WalletDbContext db, IBlockchainBackend chain, HttpContext ctx, DashboardEventBus bus) =>
+app.MapPost("/api/dashboard/broadcast-psbt", async (WalletDbContext db, IBlockchainBackend chain, HttpContext ctx, DashboardEventBus bus, WalletSyncBackgroundService sync) =>
 {
     var body = await ctx.Request.ReadFromJsonAsync<BroadcastPsbtRequest>();
     if (body is null || string.IsNullOrWhiteSpace(body.SignedPsbt))
@@ -4695,6 +4700,7 @@ app.MapPost("/api/dashboard/broadcast-psbt", async (WalletDbContext db, IBlockch
         }
         await db.SaveChangesAsync();
 
+        if (sync.UsesPolling) sync.TriggerResync();
         bus.Publish("utxos");
         bus.Publish("wallet");
 
@@ -5085,7 +5091,7 @@ app.MapGet("/api/wallet/export", async (WalletDbContext db) =>
 
     var labels = await db.Labels.ToListAsync();
     var addressBook = await db.AddressBook.Where(a => a.WalletId == wallet.Id).ToListAsync();
-    var coinjoins = await db.CoinJoinRecords.Include(c => c.Participations).ToListAsync();
+    var coinjoins = await db.CoinJoinRecords.WithWalletCounts().ToListAsync();
 
     var export = new
     {
@@ -6346,7 +6352,7 @@ app.MapPost("/api/wallet/labels/bip329", async (WalletDbContext db, HttpContext 
 // Mixing statistics summary
 app.MapGet("/api/mixing/statistics", async (WalletDbContext db) =>
 {
-    var records = await db.CoinJoinRecords.ToListAsync();
+    var records = await db.CoinJoinRecords.WithWalletCounts().ToListAsync();
     var completed = records.Where(r => r.Status == "Completed").ToList();
     var failed = records.Where(r => r.Status != "Completed").ToList();
 
@@ -6378,6 +6384,9 @@ app.MapGet("/api/wallet/sync-status", (WalletSyncBackgroundService sync) =>
     {
         syncing = sync.IsSyncing,
         monitoring = sync.IsMonitoring,
+        polling = sync.UsesPolling,
+        requiresElectrum = sync.RequiresElectrum,
+        error = sync.SyncError,
         lastSyncTime = sync.LastSyncTime,
         lastSyncUtxoCount = sync.LastSyncUtxoCount
     });
@@ -6385,11 +6394,11 @@ app.MapGet("/api/wallet/sync-status", (WalletSyncBackgroundService sync) =>
 
 app.MapPost("/api/wallet/resync", (WalletSyncBackgroundService sync) =>
 {
-    if (sync.IsSyncing)
-        return Results.Ok(new { status = "already syncing" });
-
+    if (sync.RequiresElectrum)
+        return Results.Conflict(new { status = "Configure Electrum to sync this wallet." });
+    var syncing = sync.IsSyncing;
     sync.TriggerResync();
-    return Results.Ok(new { status = "resync triggered" });
+    return Results.Ok(new { status = syncing ? "already syncing" : "resync triggered" });
 }).WithTags("Wallet");
 
 // Mixing profile catalog — exposes the server's canonical preset list so
@@ -6422,6 +6431,7 @@ app.MapGet("/api/mixing/status", (MixingManager mixer) =>
         coordinatorUrl = mixer.CoordinatorUri?.ToString(),
         activeRoundPhase = mixer.ActiveRoundPhase,
         activeRoundInputs = mixer.ActiveRoundInputCount,
+        activeRoundFlow = mixer.ActiveRoundFlow,
         torEnabled = mixer.TorEnabled,
         activeProfile = mixer.ActiveProfile,
         allowUnconfirmedCoinjoinReuse = mixer.AllowUnconfirmedCoinjoinReuse,
@@ -6433,8 +6443,11 @@ app.MapGet("/api/mixing/status", (MixingManager mixer) =>
     });
 }).WithTags("Mixing");
 
-app.MapPost("/api/mixing/start", async (MixingManager mixer, WalletDbContext db, HttpContext ctx) =>
+app.MapPost("/api/mixing/start", async (MixingManager mixer, WalletDbContext db, HttpContext ctx, WalletSyncBackgroundService sync) =>
 {
+    if (sync.RequiresElectrum)
+        return Results.Conflict("Configure Electrum to sync this wallet before mixing.");
+
     var body = await ctx.Request.ReadFromJsonAsync<MixingStartRequest>();
     if (body is null || string.IsNullOrWhiteSpace(body.Passphrase))
         return Results.BadRequest("Passphrase required");
@@ -6630,8 +6643,8 @@ record AddressLabelRequest(string Text);
 record ExposureRequest(bool Exposed);
 record SendRequest(string Destination, long AmountSat, long FeeRateSatPerVb = 2, string Strategy = "PrivacyFirst", string Passphrase = "", string[]? SelectedOutpoints = null);
 record BroadcastPsbtRequest(string SignedPsbt);
-record CreatePaymentRequest(string Destination, long AmountSat, bool Interactive = true, bool Urgent = false, string? Label = null, int? ExpiryMinutes = null, DateTimeOffset? ScheduledAt = null, int? MaxRetries = null);
-record BatchSendRequest(string Destination, long AmountSat, bool Interactive = true, bool Urgent = false, string? Label = null, int? ExpiryMinutes = null, DateTimeOffset? ScheduledAt = null, int? MaxRetries = null);
+record CreatePaymentRequest(string Destination, long AmountSat, bool Interactive = false, bool Urgent = false, string? Label = null, int? ExpiryMinutes = null, DateTimeOffset? ScheduledAt = null, int? MaxRetries = null, string? KompaktorPubKey = null);
+record BatchSendRequest(string Destination, long AmountSat, bool Interactive = false, bool Urgent = false, string? Label = null, int? ExpiryMinutes = null, DateTimeOffset? ScheduledAt = null, int? MaxRetries = null, string? KompaktorPubKey = null);
 record CreateReceiveRequest(long AmountSat, string? Label = null, int? ExpiryMinutes = null);
 record WebhookCreateRequest(string Url, string? EventFilter = null);
 record WebhookUpdateRequest(bool? IsActive = null, string? Url = null, string? EventFilter = null);

@@ -26,7 +26,7 @@ public class RemoteKompaktorRound : KompaktorRound
     private readonly TimeSpan _pollInterval;
     private readonly ILogger _logger;
     private string? _lastEventId;
-    private Task? _pollingTask;
+    private CancellationTokenSource? _polling;
     private int _consecutiveFailures;
 
     private static readonly TimeSpan MaxBackoff = TimeSpan.FromSeconds(30);
@@ -52,11 +52,11 @@ public class RemoteKompaktorRound : KompaktorRound
     /// </summary>
     public async Task StartPollingAsync(CancellationToken ct = default)
     {
-        // Initial fetch — gets all events including the Created event
-        await FetchEventsAsync(ct);
-
-        // Start background polling loop
-        _pollingTask = PollLoopAsync(ct);
+        if (_polling is not null) throw new InvalidOperationException("Polling has already started.");
+        _polling = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var token = _polling.Token;
+        await FetchEventsAsync(token);
+        _ = PollLoopAsync(token);
     }
 
     private async Task PollLoopAsync(CancellationToken ct)
@@ -103,7 +103,7 @@ public class RemoteKompaktorRound : KompaktorRound
 
     private async Task FetchEventsAsync(CancellationToken ct)
     {
-        var events = await _api.GetEventsSinceAsync(_lastEventId);
+        var events = await _api.GetEventsSinceAsync(_lastEventId, ct);
         foreach (var evt in events)
         {
             ct.ThrowIfCancellationRequested();
@@ -114,6 +114,9 @@ public class RemoteKompaktorRound : KompaktorRound
 
     public override void Dispose()
     {
+        var polling = Interlocked.Exchange(ref _polling, null);
+        polling?.Cancel();
+        polling?.Dispose();
         base.Dispose();
     }
 }

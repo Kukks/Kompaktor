@@ -30,6 +30,7 @@ public class FakeBlockchainBackend : IBlockchainBackend
     }
 
     public void StageUtxo(UtxoInfo utxo) => _utxos[utxo.OutPoint] = utxo;
+    public void RemoveUtxo(OutPoint outPoint) => _utxos.TryRemove(outPoint, out _);
     public void StageTransaction(Transaction tx) => _transactions[tx.GetHash()] = tx;
 
     public void RaiseAddressNotification(Script script, uint256 txId, int? height)

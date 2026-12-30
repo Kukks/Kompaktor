@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="374" height="270" viewBox="0 0 374 270" fill="none">
+  <defs>
+    <linearGradient id="t" x1="20" x2="362" y1="0" y2="0" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#65cfab" stop-opacity="0"/>
+      <stop offset=".54" stop-color="#69debd" stop-opacity=".46"/>
+      <stop offset="1" stop-color="#c5f680" stop-opacity=".95"/>
+    </linearGradient>
+    <path id="arc" d="M-25 278 C97 251 128 11 222 94 S282 235 434 48"/>
+    <g id="band">
+      <use href="#arc"/>
+      <use href="#arc" y="6"/>
+      <use href="#arc" y="12"/>
+      <use href="#arc" y="18"/>
+      <use href="#arc" y="24"/>
+      <use href="#arc" y="30"/>
+    </g>
+  </defs>
+  <g stroke="url(#t)" stroke-width="1.15">
+    <use href="#band" transform="translate(0 -35) skewX(9)"/>
+    <use href="#band" transform="translate(0 1) skewX(9)"/>
+    <use href="#band" transform="translate(0 37) skewX(9)"/>
+    <use href="#band" transform="translate(0 73) skewX(9)"/>
+    <use href="#band" transform="translate(0 109) skewX(9)"/>
+    <use href="#band" transform="translate(0 145) skewX(9)"/>
+    <use href="#band" transform="translate(66 221) scale(.93 -1.12)"/>
+    <use href="#band" transform="translate(66 260) scale(.93 -1.12)"/>
+    <use href="#band" transform="translate(66 300) scale(.93 -1.12)"/>
+  </g>
+</svg>

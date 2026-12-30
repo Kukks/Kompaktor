@@ -53,18 +53,8 @@ public class KompaktorRoundOperator : KompaktorRound, IKompaktorRoundApi
         {
             await HandleStatusChange(statusUpdate.Status);
         }
-        else if (Status == KompaktorStatus.InputRegistration &&
-                 roundEvent is KompaktorRoundEventInputRegistered &&
-                 _inputSoftTimeoutReached &&
-                 RoundEventCreated.InputCount.Contains(Inputs.Count))
-        {
-            _logger.LogInformation("Soft timeout reached and minimum inputs met ({InputCount}), transitioning early",
-                Inputs.Count);
-            PruneDisconnectedInputs();
-            WarnIfNoP2trInput();
-            await UpdateStatus(KompaktorStatus.OutputRegistration);
-        }
-        else if (Status == KompaktorStatus.OutputRegistration && NotReadyToSign.IsEmpty)
+        else if (roundEvent is KompaktorRoundEventOutputRegistered &&
+                 Status == KompaktorStatus.OutputRegistration && NotReadyToSign.IsEmpty)
         {
             await UpdateStatus(KompaktorStatus.Signing);
         }
@@ -113,6 +103,9 @@ public class KompaktorRoundOperator : KompaktorRound, IKompaktorRoundApi
             throw new KompaktorProtocolException(KompaktorProtocolErrorCode.InvalidCredentialRequest,
                 "Amount credential must be 0 for a quote");
 
+        if (quoteRequest.Signature.FundProofs.Length != 1)
+            throw new KompaktorProtocolException(KompaktorProtocolErrorCode.InvalidOwnershipProof,
+                "Expected one funding input");
         var txIn = quoteRequest.Signature.FundProofs[0];
 
         // Check if coin is banned
@@ -189,6 +182,9 @@ public class KompaktorRoundOperator : KompaktorRound, IKompaktorRoundApi
 
     public async Task<KompaktorRoundEventInputRegistered> RegisterInput(RegisterInputRequest request)
     {
+        if (Status != KompaktorStatus.InputRegistration)
+            throw new KompaktorProtocolException(KompaktorProtocolErrorCode.WrongPhase,
+                "Round is not in input registration phase");
         if (ActiveQuotes.Remove(request.Secret, out var quote))
         {
             if (quote.response.CredentialAmount < request.CredentialsRequest.Delta)
@@ -196,9 +192,20 @@ public class KompaktorRoundOperator : KompaktorRound, IKompaktorRoundApi
                     "Amount credential request too high");
             var credentialsResponse = await CredentialIssuers[CredentialType.Amount]
                 .HandleRequestAsync(request.CredentialsRequest, _cts.Token);
-            if (NotReadyToSign.TryAdd(request.Secret, quote.coin.Outpoint))
+            await _statusSemaphore.WaitAsync(_cts.Token);
+            try
             {
-                return await AddEvent(new KompaktorRoundEventInputRegistered(quote.quoteRequest, credentialsResponse, quote.coin));
+                if (Status != KompaktorStatus.InputRegistration)
+                    throw new KompaktorProtocolException(KompaktorProtocolErrorCode.WrongPhase,
+                        "Input registration has ended");
+                if (Inputs.Count >= RoundEventCreated.InputCount.Max)
+                    throw new KompaktorProtocolException(KompaktorProtocolErrorCode.InputCountExceeded, "Round is full");
+                if (NotReadyToSign.TryAdd(request.Secret, quote.coin.Outpoint))
+                    return await AddEvent(new KompaktorRoundEventInputRegistered(quote.quoteRequest, credentialsResponse, quote.coin));
+            }
+            finally
+            {
+                _statusSemaphore.Release();
             }
         }
 
@@ -213,13 +220,37 @@ public class KompaktorRoundOperator : KompaktorRound, IKompaktorRoundApi
     /// </summary>
     public bool Connect(string secret)
     {
-        if (!NotReadyToSign.ContainsKey(secret))
+        if (!NotReadyToSign.TryGetValue(secret, out var outpoint) || !_connectedSecrets.TryAdd(secret, outpoint))
             return false;
-        var outpoint = NotReadyToSign[secret];
-        _connectedSecrets[secret] = outpoint;
         _logger.LogDebug("Connection opened for {Outpoint}. Connected: {Count}",
             outpoint, _connectedSecrets.Count);
+        if (_inputSoftTimeoutReached)
+            _ = TryFinishInputRegistration(early: true);
         return true;
+    }
+
+    private async Task TryFinishInputRegistration(bool early)
+    {
+        try
+        {
+            await _statusSemaphore.WaitAsync(_cts.Token);
+            try
+            {
+                if (Status != KompaktorStatus.InputRegistration) return;
+                var enough = RoundEventCreated.InputCount.Contains(Inputs.Count);
+                // A wallet can only connect after its registration response has arrived.
+                if (early && (!enough || _connectedSecrets.Count != Inputs.Count)) return;
+                if (!early) PruneDisconnectedInputs();
+                if (enough) WarnIfNoP2trInput();
+                await SetStatusUnderLock(enough ? KompaktorStatus.OutputRegistration : KompaktorStatus.Failed);
+            }
+            finally
+            {
+                _statusSemaphore.Release();
+            }
+        }
+        catch (OperationCanceledException) when (_cts.IsCancellationRequested) { }
+        catch (Exception e) { _logger.LogException("Input registration transition failed", e); }
     }
 
     /// <summary>
@@ -498,16 +529,7 @@ public class KompaktorRoundOperator : KompaktorRound, IKompaktorRoundApi
                             _inputSoftTimeoutReached = true;
                             _logger.LogInformation("Input registration soft timeout reached ({SoftTimeout}), {InputCount} inputs registered",
                                 softTimeout, Inputs.Count);
-                            // Check immediately — inputs may already meet minimum
-                            if (created.InputCount.Contains(Inputs.Count))
-                            {
-                                _logger.LogInformation("Minimum inputs met at soft timeout ({InputCount}), transitioning early",
-                                    Inputs.Count);
-                                PruneDisconnectedInputs();
-                                WarnIfNoP2trInput();
-                                await UpdateStatus(KompaktorStatus.OutputRegistration);
-                            }
-                            // Otherwise, HandleNewEvents will check on each subsequent InputRegistered
+                            await TryFinishInputRegistration(early: true);
                         }
                         catch (OperationCanceledException) { }
                         catch (Exception e) { _logger.LogException("Input soft timeout handler failed", e); }
@@ -520,18 +542,7 @@ public class KompaktorRoundOperator : KompaktorRound, IKompaktorRoundApi
                     try
                     {
                         await Task.Delay(created.InputTimeout, _cts.Token);
-                        if (Status != KompaktorStatus.InputRegistration) return;
-                        if (!created.InputCount.Contains(Inputs.Count))
-                        {
-                            _logger.LogDebug("Input registration failed due to input count not met");
-                            await UpdateStatus(KompaktorStatus.Failed);
-                            return;
-                        }
-                        _logger.LogDebug("Input registration completed with {InputCount} inputs and {QuoteCount} remaining quotes",
-                            Inputs.Count, ActiveQuotes.Count);
-                        PruneDisconnectedInputs();
-                        WarnIfNoP2trInput();
-                        await UpdateStatus(KompaktorStatus.OutputRegistration);
+                        await TryFinishInputRegistration(early: false);
                     }
                     catch (OperationCanceledException) { }
                     catch (Exception e) { _logger.LogException("Input phase timeout handler failed", e); }
@@ -708,21 +719,26 @@ public class KompaktorRoundOperator : KompaktorRound, IKompaktorRoundApi
         await _statusSemaphore.WaitAsync();
         try
         {
-            if (status == Status) return;
-            if (status < Status)
-                throw new KompaktorProtocolException(KompaktorProtocolErrorCode.WrongPhase,
-                    "Cannot go back in status");
-
-            if (status == KompaktorStatus.Signing)
-                await SignTranscript();
-            _logger.LogInformation("[{RoundId}] {OldPhase} -> {NewPhase} | Inputs={InputCount} Outputs={OutputCount} Signatures={SignatureCount}",
-                RoundEventCreated?.RoundId ?? "?", Status, status, Inputs.Count, Outputs.Count, SignatureCount);
-            await AddEvent(new KompaktorRoundEventStatusUpdate(status));
+            await SetStatusUnderLock(status);
         }
         finally
         {
             _statusSemaphore.Release();
         }
+    }
+
+    private async Task SetStatusUnderLock(KompaktorStatus status)
+    {
+        if (status == Status) return;
+        if (status < Status)
+            throw new KompaktorProtocolException(KompaktorProtocolErrorCode.WrongPhase,
+                "Cannot go back in status");
+
+        if (status == KompaktorStatus.Signing)
+            await SignTranscript();
+        _logger.LogInformation("[{RoundId}] {OldPhase} -> {NewPhase} | Inputs={InputCount} Outputs={OutputCount} Signatures={SignatureCount}",
+            RoundEventCreated?.RoundId ?? "?", Status, status, Inputs.Count, Outputs.Count, SignatureCount);
+        await AddEvent(new KompaktorRoundEventStatusUpdate(status));
     }
 
     public override void Dispose()

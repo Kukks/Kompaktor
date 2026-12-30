@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using Kompaktor.Models;
 using Kompaktor.Utils;
 using NBitcoin;
@@ -8,8 +7,10 @@ namespace Kompaktor;
 
 public class KompaktorRound : IDisposable
 {
-    private readonly ConcurrentQueue<KompaktorRoundEvent> _events = new();
-    private readonly SemaphoreSlim _lock = new(1, 1);
+    private readonly List<KompaktorRoundEvent> _events = [];
+    private readonly object _lock = new();
+    private readonly CancellationTokenSource _lifetime = new();
+    internal CancellationToken Lifetime => _lifetime.Token;
 
     // Cached derived state — invalidated on each new event
     private volatile KompaktorRoundEvent[]? _cachedEvents;
@@ -26,20 +27,8 @@ public class KompaktorRound : IDisposable
             var cached = _cachedEvents;
             if (cached is not null) return cached;
 
-            _lock.Wait();
-            try
-            {
-                cached = _cachedEvents;
-                if (cached is not null) return cached;
-
-                cached = _events.ToArray();
-                _cachedEvents = cached;
-                return cached;
-            }
-            finally
-            {
-                _lock.Release();
-            }
+            lock (_lock)
+                return _cachedEvents ??= _events.ToArray();
         }
     }
 
@@ -52,9 +41,12 @@ public class KompaktorRound : IDisposable
             var cached = _cachedStatus;
             if (cached >= 0) return (KompaktorStatus)cached;
 
-            var status = Events.OfType<KompaktorRoundEventStatusUpdate>().Last().Status;
-            _cachedStatus = (int)status;
-            return status;
+            lock (_lock)
+            {
+                if (_cachedStatus < 0)
+                    _cachedStatus = (int)Events.OfType<KompaktorRoundEventStatusUpdate>().Last().Status;
+                return (KompaktorStatus)_cachedStatus;
+            }
         }
     }
 
@@ -65,13 +57,14 @@ public class KompaktorRound : IDisposable
             var cached = _cachedInputs;
             if (cached is not null) return cached;
 
-            var inputs = Events.OfType<KompaktorRoundEventInputRegistered>()
-                .Select(x => x.Coin)
-                .OrderByDescending(x => x.Amount)
-                .ThenBy(x => x.Outpoint.ToBytes(), ByteArrayComparer.Comparer)
-                .ToList();
-            _cachedInputs = inputs;
-            return inputs;
+            lock (_lock)
+            {
+                return _cachedInputs ??= Events.OfType<KompaktorRoundEventInputRegistered>()
+                    .Select(x => x.Coin)
+                    .OrderByDescending(x => x.Amount)
+                    .ThenBy(x => x.Outpoint.ToBytes(), ByteArrayComparer.Comparer)
+                    .ToList();
+            }
         }
     }
 
@@ -82,14 +75,15 @@ public class KompaktorRound : IDisposable
             var cached = _cachedOutputs;
             if (cached is not null) return cached;
 
-            var outputs = Events.OfType<KompaktorRoundEventOutputRegistered>().Select(x => x.Request.Output)
-                .GroupBy(x => x.ScriptPubKey)
-                .Select(x => new TxOut(x.Sum(y => y.Value), x.Key))
-                .OrderByDescending(x => x.Value)
-                .ThenBy(x => x.ScriptPubKey.ToBytes(true), ByteArrayComparer.Comparer)
-                .ToList();
-            _cachedOutputs = outputs;
-            return outputs;
+            lock (_lock)
+            {
+                return _cachedOutputs ??= Events.OfType<KompaktorRoundEventOutputRegistered>().Select(x => x.Request.Output)
+                    .GroupBy(x => x.ScriptPubKey)
+                    .Select(x => new TxOut(x.Sum(y => y.Value), x.Key))
+                    .OrderByDescending(x => x.Value)
+                    .ThenBy(x => x.ScriptPubKey.ToBytes(true), ByteArrayComparer.Comparer)
+                    .ToList();
+            }
         }
     }
 
@@ -146,6 +140,7 @@ public class KompaktorRound : IDisposable
 
     public virtual void Dispose()
     {
+        _lifetime.Cancel();
         NewEvent = null;
     }
 
@@ -155,7 +150,7 @@ public class KompaktorRound : IDisposable
         foreach (var input in Inputs) transaction.Inputs.Add(input.Outpoint);
         foreach (var output in Outputs) transaction.Outputs.Add(output);
 
-        foreach (var sigs in _events.OfType<KompaktorRoundEventSignaturePosted>())
+        foreach (var sigs in Events.OfType<KompaktorRoundEventSignaturePosted>())
         {
             transaction.Inputs.FindIndexedInput(sigs.Request.OutPoint).WitScript = sigs.Request.Witness;
         }
@@ -205,15 +200,10 @@ public class KompaktorRound : IDisposable
 
     protected virtual async Task<T> AddEvent<T>(T @event) where T : KompaktorRoundEvent
     {
-        await _lock.WaitAsync();
-        try
+        lock (_lock)
         {
-            _events.Enqueue(@event);
+            _events.Add(@event);
             InvalidateCache(@event);
-        }
-        finally
-        {
-            _lock.Release();
         }
 
         await NewEvent.InvokeIfNotNullAsync(this, @event);

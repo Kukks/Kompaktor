@@ -22,7 +22,15 @@ public class WalletSyncBackgroundService : BackgroundService
     private IServiceScope? _scope;
 
     public bool IsSyncing { get; private set; }
-    public bool IsMonitoring { get; private set; }
+    private bool _monitoring;
+    private string? _syncError;
+    public bool IsMonitoring => _monitoring && _blockchain.IsConnected;
+    public bool RequiresElectrum => _blockchain is BitcoinCoreBackend && _network != Network.RegTest;
+    public bool UsesPolling => _blockchain is BitcoinCoreBackend && !RequiresElectrum;
+    private bool ElectrumDisconnected => _blockchain is ElectrumBackend or MultiServerBackend && !_blockchain.IsConnected;
+    public string? SyncError => ElectrumDisconnected
+        ? "Electrum disconnected. Check the server settings and resync to reconnect."
+        : _syncError;
     public DateTimeOffset? LastSyncTime { get; private set; }
     public int LastSyncUtxoCount { get; private set; }
 
@@ -33,7 +41,8 @@ public class WalletSyncBackgroundService : BackgroundService
     /// </summary>
     public void TriggerResync()
     {
-        _resyncSignal.Release();
+        try { _resyncSignal.Release(); }
+        catch (SemaphoreFullException) { }
     }
 
     public WalletSyncBackgroundService(
@@ -52,6 +61,8 @@ public class WalletSyncBackgroundService : BackgroundService
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        if (RequiresElectrum) return;
+
         // Wait briefly for app startup to complete
         await Task.Delay(1000, stoppingToken);
 
@@ -76,6 +87,12 @@ public class WalletSyncBackgroundService : BackgroundService
         }
 
         _syncService = new WalletSyncService(db, _blockchain, _network);
+        _syncService.ConfirmationsChanged += () => _eventBus.Publish("utxos");
+        _syncService.NotificationFailed += error =>
+        {
+            _logger.LogWarning(error, "Wallet notification failed, requesting a full sync");
+            TriggerResync();
+        };
 
         _syncService.UtxosReceived += utxos =>
         {
@@ -89,58 +106,28 @@ public class WalletSyncBackgroundService : BackgroundService
             _eventBus.Publish("utxos");
         };
 
-        // Initial full sync
-        try
-        {
-            IsSyncing = true;
-            _logger.LogInformation("Starting full wallet sync for {WalletId}", wallet.Id);
-            await _syncService.FullSyncAsync(wallet.Id, stoppingToken);
-            LastSyncTime = DateTimeOffset.UtcNow;
-            LastSyncUtxoCount = _syncService.LastSyncUtxoCount;
-            IsSyncing = false;
-            _logger.LogInformation("Full sync complete: {Count} UTXOs discovered", LastSyncUtxoCount);
-            _eventBus.Publish("utxos");
-        }
-        catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
-        {
-            IsSyncing = false;
-            _logger.LogError(ex, "Full sync failed");
-        }
-
-        // Start real-time monitoring
-        try
-        {
-            await _syncService.StartMonitoringAsync(wallet.Id, stoppingToken);
-            IsMonitoring = true;
-            _logger.LogInformation("Real-time UTXO monitoring started");
-        }
-        catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
-        {
-            _logger.LogError(ex, "Failed to start real-time monitoring");
-        }
-
-        // Periodic re-sync every 60 seconds, or immediately on manual trigger
         while (!stoppingToken.IsCancellationRequested)
         {
+            IsSyncing = true;
             try
             {
-                // Wait for either 60s timeout or manual resync trigger
-                using var delayCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
-                var delayTask = Task.Delay(TimeSpan.FromSeconds(60), delayCts.Token);
-                var signalTask = _resyncSignal.WaitAsync(delayCts.Token);
-                await Task.WhenAny(delayTask, signalTask);
-                delayCts.Cancel(); // Cancel whichever didn't finish
+                if (ElectrumDisconnected)
+                {
+                    _monitoring = false;
+                    await _syncService.StopMonitoringAsync();
+                    await _blockchain.ConnectAsync(stoppingToken);
+                }
 
-                if (stoppingToken.IsCancellationRequested) break;
-
-                IsSyncing = true;
+                if (UsesPolling) db.ChangeTracker.Clear();
                 await _syncService.FullSyncAsync(wallet.Id, stoppingToken);
                 LastSyncTime = DateTimeOffset.UtcNow;
                 LastSyncUtxoCount = _syncService.LastSyncUtxoCount;
-                IsSyncing = false;
-
-                if (LastSyncUtxoCount > 0)
-                    _eventBus.Publish("utxos");
+                if (!UsesPolling && !_monitoring)
+                {
+                    await _syncService.StartMonitoringAsync(wallet.Id, stoppingToken);
+                    _monitoring = true;
+                }
+                _syncError = null;
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
@@ -148,9 +135,17 @@ public class WalletSyncBackgroundService : BackgroundService
             }
             catch (Exception ex)
             {
-                IsSyncing = false;
-                _logger.LogWarning(ex, "Periodic sync failed — will retry next cycle");
+                if (!_monitoring) await _syncService.StopMonitoringAsync();
+                _syncError = "Wallet sync failed. Balances may be out of date.";
+                _logger.LogWarning(ex, "Wallet sync failed. Will retry on the next refresh");
             }
+            finally
+            {
+                IsSyncing = false;
+                _eventBus.Publish("sync");
+            }
+
+            await _resyncSignal.WaitAsync(TimeSpan.FromMinutes(1), stoppingToken);
         }
     }
 
@@ -170,7 +165,7 @@ public class WalletSyncBackgroundService : BackgroundService
             await _syncService.DisposeAsync();
             _syncService = null;
         }
-        IsMonitoring = false;
+        _monitoring = false;
 
         _scope?.Dispose();
         _scope = null;

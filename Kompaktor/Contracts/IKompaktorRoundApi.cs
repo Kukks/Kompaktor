@@ -11,6 +11,7 @@ public interface IKompaktorRoundApi
     Task<InputRegistrationQuoteResponse> PreRegisterInput(RegisterInputQuoteRequest quoteRequest);
     Task<KompaktorRoundEventInputRegistered> RegisterInput(RegisterInputRequest quoteRequest);
     bool Connect(string secret);
+    Task<bool> ConnectAsync(string secret, CancellationToken ct) => Task.FromResult(Connect(secret));
     void Disconnect(string secret);
     Task<KompaktorRoundCredentialReissuanceResponse> ReissueCredentials(CredentialReissuanceRequest request);
     Task<KompaktorRoundEventOutputRegistered> RegisterOutput(RegisterOutputRequest request);

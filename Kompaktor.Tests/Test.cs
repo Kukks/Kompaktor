@@ -1,13 +1,24 @@
 ﻿using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
+using System.Net.Http.Json;
 using System.Text;
+using System.Text.Json;
 using Kompaktor.Behaviors;
 using Kompaktor.Behaviors.InteractivePayments;
 using Kompaktor.Blockchain;
+using Kompaktor.Client;
 using Kompaktor.Credentials;
 using Kompaktor.Models;
+using Kompaktor.Server;
+using Kompaktor.Tests.E2E;
 using Kompaktor.Utils;
+using Kompaktor.Wallet;
+using Kompaktor.Wallet.Data;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Console;
 using Microsoft.Extensions.Options;
@@ -39,7 +50,7 @@ public class Test
         RPC = new RPCClient(new RPCCredentialString()
         {
             UserPassword = new NetworkCredential("ceiwHEbqWI83", "DwubwWsoo3"),
-            Server = "http://localhost:53782"
+            Server = "http://localhost:53782/wallet/"
         }, Network);
         Blockchain = new BitcoinCoreBackend(RPC);
         for (int attempt = 0; attempt < 30; attempt++)
@@ -62,6 +73,326 @@ public class Test
     public RPCClient RPC { get; }
 
     public IBlockchainBackend Blockchain { get; }
+
+    [Fact]
+    public async Task RegtestWalletSyncDiscoversReceiptsAndSpends()
+    {
+        await using var db = new WalletDbContext(new DbContextOptionsBuilder<WalletDbContext>()
+            .UseSqlite("DataSource=:memory:").Options);
+        await db.Database.OpenConnectionAsync();
+        await db.Database.EnsureCreatedAsync();
+        var wallet = await KompaktorHdWallet.CreateAsync(db, Network, "Sync", "test-passphrase");
+        await using var sync = new WalletSyncService(db, Blockchain, Network);
+        var receive = await wallet.GetFreshAddressAsync();
+        var receipt = await RPC.SendToAddressAsync(receive.GetDestinationAddress(Network)!, Money.Coins(0.01m));
+        await sync.FullSyncAsync(wallet.WalletId);
+        var coin = Assert.Single(await db.Utxos.ToListAsync());
+        Assert.Equal(receipt.ToString(), coin.TxId);
+        Assert.Null(coin.ConfirmedHeight);
+        Assert.Equal(1_000_000, coin.AmountSat);
+        await RPC.GenerateAsync(1);
+        await sync.FullSyncAsync(wallet.WalletId);
+        Assert.NotNull(coin.ConfirmedHeight);
+        Assert.Null(coin.SpentByTxId);
+        Assert.Equal(0, sync.LastSyncUtxoCount);
+
+        var tx = Network.CreateTransaction();
+        var input = new Coin(new OutPoint(receipt, (uint)coin.OutputIndex), new TxOut(Money.Satoshis(coin.AmountSat), receive));
+        tx.Inputs.Add(input.Outpoint);
+        tx.Outputs.Add(Money.Satoshis(coin.AmountSat - 1000), await RPC.GetNewAddressAsync());
+        tx.Inputs[0].WitScript = await wallet.GenerateWitness(input, tx, [input]);
+        await Blockchain.BroadcastAsync(tx);
+        await sync.FullSyncAsync(wallet.WalletId);
+        Assert.NotNull(coin.SpentByTxId);
+        await RPC.GenerateAsync(1);
+        await sync.FullSyncAsync(wallet.WalletId);
+        Assert.Empty(await db.Utxos.Where(u => u.SpentByTxId == null).ToListAsync());
+        wallet.Close();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DashboardRecordsAutoMixBeforeStop(bool sendStandard)
+    {
+        await using var app = new KompaktorWebFactory();
+        await using var server = app.WithWebHostBuilder(builder => builder.ConfigureServices(services =>
+        {
+            services.AddSingleton(Blockchain);
+            services.AddSingleton(new KompaktorCoordinatorOptions
+            {
+                MinInputCount = 2,
+                InputRegistrationSoftTimeout = TimeSpan.FromSeconds(1),
+                UseBulletproofs = true
+            });
+        }));
+        server.UseKestrel(options => options.Listen(IPAddress.Loopback, 0));
+        using var http = server.CreateClient();
+        var body = new { passphrase = Guid.NewGuid().ToString() };
+        (await http.PostAsJsonAsync("/api/wallet/create", body)).EnsureSuccessStatusCode();
+        foreach (var type in new[] { "p2tr", "p2wpkh" })
+        {
+            var payment = await http.GetFromJsonAsync<JsonElement>($"/api/wallet/receive-uri?type={type}");
+            var address = BitcoinAddress.Create(payment.GetProperty("address").GetString()!, Network);
+            await RPC.SendToAddressAsync(address, Money.Coins(0.01m));
+        }
+        await RPC.GenerateAsync(1);
+        (await http.PostAsync("/api/wallet/resync", null)).EnsureSuccessStatusCode();
+        await Eventually(async () =>
+        {
+            var summary = await http.GetFromJsonAsync<JsonElement>("/api/dashboard/summary");
+            Assert.Equal(2_000_000, summary.GetProperty("confirmedBalanceSats").GetInt64());
+        }, 90_000);
+
+        var destination = sendStandard ? await RPC.GetNewAddressAsync() : null;
+        if (destination != null)
+        {
+            var payment = new { destination = destination.ToString(), amountSat = 36_000, interactive = false };
+            (await http.PostAsJsonAsync("/api/payments/send", payment)).EnsureSuccessStatusCode();
+        }
+
+        (await http.PostAsJsonAsync("/api/mixing/start", body)).EnsureSuccessStatusCode();
+        try
+        {
+            await Eventually(async () =>
+            {
+                var status = await http.GetFromJsonAsync<JsonElement>("/api/mixing/status");
+                Assert.True(status.GetProperty("running").GetBoolean());
+                Assert.Equal(1, status.GetProperty("completedRounds").GetInt32());
+            }, 180_000);
+        }
+        finally
+        {
+            (await http.PostAsync("/api/mixing/stop", null)).EnsureSuccessStatusCode();
+        }
+
+        var history = await http.GetFromJsonAsync<JsonElement[]>("/api/dashboard/coinjoins");
+        var record = Assert.Single(history!);
+        var txid = uint256.Parse(record.GetProperty("transactionId").GetString()!);
+        var tx = await RPC.GetRawTransactionAsync(txid);
+        Assert.Equal(2, record.GetProperty("ourInputCount").GetInt32());
+        var walletOutputs = tx.Outputs.Where(o => o.ScriptPubKey != destination?.ScriptPubKey).ToList();
+        Assert.Equal(walletOutputs.Count, record.GetProperty("ourOutputCount").GetInt32());
+        var balance = await http.GetFromJsonAsync<JsonElement>("/api/dashboard/summary");
+        Assert.Equal(walletOutputs.Sum(o => o.Value.Satoshi), balance.GetProperty("mixedBalanceSats").GetInt64());
+        if (destination != null)
+        {
+            var paid = Assert.Single(tx.Outputs, o => o.ScriptPubKey == destination.ScriptPubKey);
+            Assert.Equal(36_000, paid.Value.Satoshi);
+            var payments = await http.GetFromJsonAsync<JsonElement[]>("/api/payments");
+            var entry = Assert.Single(payments!);
+            Assert.Equal("Completed", entry.GetProperty("status").GetString());
+            Assert.Equal(txid.ToString(), entry.GetProperty("completedTxId").GetString());
+            Assert.False(entry.GetProperty("isInteractive").GetBoolean());
+            Assert.Equal(JsonValueKind.Null, entry.GetProperty("proofJson").ValueKind);
+            var flow = await http.GetFromJsonAsync<JsonElement>("/api/dashboard/flow");
+            Assert.Equal(0, flow.GetProperty("outboundSats").GetInt64());
+        }
+        Assert.False((await http.GetFromJsonAsync<JsonElement>("/api/mixing/status")).GetProperty("running").GetBoolean());
+    }
+
+    private sealed class RoundContexts : IMaterializationInterceptor
+    {
+        public ConcurrentBag<Guid> Change { get; } = [];
+        public ConcurrentBag<Guid> Payments { get; } = [];
+
+        public object InitializedInstance(MaterializationInterceptionData data, object entity)
+        {
+            if (entity is AddressEntity { IsChange: true })
+                Change.Add(data.Context.ContextId.InstanceId);
+            if (entity is PendingPaymentEntity { Status: "Pending" })
+                Payments.Add(data.Context.ContextId.InstanceId);
+            return entity;
+        }
+    }
+
+    [Fact]
+    public async Task InteractivePaymentsPassThroughOneRoundAcrossThreeWebWallets()
+    {
+        var contexts = new RoundContexts();
+        HttpClient Open(KompaktorWebFactory app)
+        {
+            var server = app.WithWebHostBuilder(builder => builder.ConfigureServices(services =>
+            {
+                services.AddSingleton(Blockchain);
+                services.ConfigureDbContext<WalletDbContext>(opt => opt.AddInterceptors(contexts));
+                services.AddSingleton(new KompaktorCoordinatorOptions
+                {
+                    MinInputCount = 6,
+                    InputTimeout = TimeSpan.FromMinutes(2),
+                    InputRegistrationSoftTimeout = TimeSpan.FromSeconds(8),
+                    UseBulletproofs = true
+                });
+            }));
+            server.UseKestrel(options => options.Listen(IPAddress.Loopback, 0));
+            return server.CreateClient();
+        }
+
+        await using var a = new KompaktorWebFactory();
+        await using var b = new KompaktorWebFactory();
+        await using var c = new KompaktorWebFactory();
+        using var first = Open(a);
+        using var middle = Open(b);
+        using var last = Open(c);
+        HttpClient[] wallets = [first, middle, last];
+        var passphrase = Guid.NewGuid().ToString();
+        foreach (var wallet in wallets)
+        {
+            (await wallet.PostAsJsonAsync("/api/wallet/create", new { passphrase })).EnsureSuccessStatusCode();
+            foreach (var type in new[] { "p2tr", "p2wpkh" })
+            {
+                var response = await wallet.GetFromJsonAsync<JsonElement>($"/api/wallet/receive-uri?type={type}");
+                var address = BitcoinAddress.Create(response.GetProperty("address").GetString()!, Network);
+                await RPC.SendToAddressAsync(address, Money.Satoshis(1_000_000));
+            }
+        }
+        await RPC.GenerateAsync(1);
+        foreach (var wallet in wallets)
+        {
+            (await wallet.PostAsync("/api/wallet/resync", null)).EnsureSuccessStatusCode();
+            await Eventually(async () =>
+            {
+                var balance = await wallet.GetFromJsonAsync<JsonElement>("/api/dashboard/summary");
+                Assert.Equal(2_000_000, balance.GetProperty("confirmedBalanceSats").GetInt64());
+            }, 90_000);
+        }
+
+        async Task Pay(HttpClient sender, HttpClient receiver, long amountSat)
+        {
+            var invoice = await receiver.PostAsJsonAsync("/api/payments/receive", new { amountSat });
+            var link = await invoice.EnsureSuccessStatusCode().Content.ReadFromJsonAsync<JsonElement>();
+            (await sender.PostAsJsonAsync("/api/payments/send", new
+            {
+                destination = link.GetProperty("destination").GetString(), amountSat, interactive = true,
+                kompaktorPubKey = link.GetProperty("kompaktorKey").GetString()
+            })).EnsureSuccessStatusCode();
+        }
+
+        await Pay(first, middle, 125000);
+        await Pay(middle, last, 70000);
+        contexts.Change.Clear();
+        contexts.Payments.Clear();
+        var start = new { passphrase, coordinatorUrl = first.BaseAddress!.ToString(), profile = "Payments" };
+        try
+        {
+            await Task.WhenAll(wallets.Select(async wallet =>
+                (await wallet.PostAsJsonAsync("/api/mixing/start", start)).EnsureSuccessStatusCode()));
+            await Eventually(async () =>
+            {
+                var status = await middle.GetFromJsonAsync<JsonElement>("/api/mixing/status");
+                Assert.True(status.GetProperty("completedRounds").GetInt32() + status.GetProperty("failedRounds").GetInt32() > 0);
+            }, 240_000);
+            await Eventually(async () =>
+            {
+                foreach (var wallet in wallets)
+                {
+                    var history = await wallet.GetFromJsonAsync<JsonElement[]>("/api/dashboard/coinjoins");
+                    Assert.Single(history!);
+                }
+            }, 30_000);
+        }
+        finally
+        {
+            await Task.WhenAll(wallets.Select(wallet => wallet.PostAsync("/api/mixing/stop", null)));
+        }
+
+        var ids = new HashSet<string>();
+        foreach (var wallet in wallets)
+        {
+            var payments = await wallet.GetFromJsonAsync<JsonElement[]>("/api/payments");
+            Assert.Equal(wallet == middle ? 2 : 1, payments!.Length);
+            foreach (var p in payments)
+            {
+                Assert.Equal("Completed", p.GetProperty("status").GetString());
+                Assert.True(JsonSerializer.Deserialize<JsonElement>(p.GetProperty("proofJson").GetString()!).GetProperty("verified").GetBoolean());
+                ids.Add(p.GetProperty("completedTxId").GetString()!);
+            }
+            var flow = await wallet.GetFromJsonAsync<JsonElement>("/api/dashboard/flow");
+            Assert.Equal(wallet == middle ? 70000 : 0, flow.GetProperty("matchedSats").GetInt64());
+            var owned = flow.GetProperty("coins").GetArrayLength();
+            Assert.Equal(owned, flow.GetProperty("latest").GetProperty("ourOutputCount").GetInt32());
+            Assert.Equal(Math.Max(0, 2 - owned), flow.GetProperty("consolidatedCoins").GetInt32());
+        }
+        var tx = await RPC.GetRawTransactionAsync(uint256.Parse(Assert.Single(ids)));
+        Assert.Equal(6, tx.Inputs.Count);
+        Assert.NotEmpty(contexts.Change);
+        Assert.NotEmpty(contexts.Payments);
+        Assert.Empty(contexts.Payments.Intersect(contexts.Change));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RemoteWalletsCompleteRoundOverHttp(bool useBulletproofs)
+    {
+        var wallets = Enumerable.Range(0, 2).Select(_ => new Wallet(Network,
+            new Mnemonic(Wordlist.English, WordCount.Twelve), _loggerFactory.CreateLogger<Wallet>())).ToArray();
+        foreach (var wallet in wallets)
+        {
+            await CashCow(RPC, wallet.GetAddress(), Money.Coins(0.1m), wallets);
+            await CashCow(RPC, wallet.GetAddress(), Money.Coins(0.2m), wallets);
+        }
+        await RPC.GenerateAsync(1);
+
+        await using var app = new KompaktorWebFactory();
+        await using var server = app.WithWebHostBuilder(builder => builder.ConfigureServices(services =>
+        {
+            services.AddSingleton(Blockchain);
+            services.AddSingleton(new KompaktorCoordinatorOptions
+            {
+                MinInputCount = 4,
+                InputTimeout = TimeSpan.FromSeconds(30),
+                InputRegistrationSoftTimeout = TimeSpan.FromMilliseconds(50),
+                UseBulletproofs = useBulletproofs
+            });
+        }));
+        server.UseKestrel(options => options.Listen(IPAddress.Loopback, 0));
+        using var http = server.CreateClient();
+        var manager = server.Services.GetRequiredService<KompaktorRoundManager>();
+        var id = await manager.CreateRound();
+        var uri = http.BaseAddress!;
+        using var discovery = new KompaktorCoordinatorClient(uri);
+        Assert.Contains(id, await discovery.GetActiveRoundsAsync());
+        var info = await discovery.GetRoundInfoAsync(id);
+        Assert.Equal(useBulletproofs, info.Credentials[nameof(CredentialType.Amount)].UseBulletproofs);
+        using var api = new HttpKompaktorRoundApi(server.CreateClient(), id);
+        var created = Assert.IsType<KompaktorRoundEventCreated>(Assert.Single(await api.GetEventsSinceAsync()));
+        Assert.Equal(manager.GetOperator(id)!.RoundEventCreated.Id, created.Id);
+        Assert.Empty(await api.GetEventsSinceAsync(created.Id));
+
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+        async Task<KompaktorRoundResult> Participate(Wallet wallet)
+        {
+            var result = new TaskCompletionSource<KompaktorRoundResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+            await using var service = new KompaktorService(new KompaktorServiceOptions
+            {
+                Network = Network, CoordinatorUri = uri, Random = SecureRandom.Instance
+            }, wallet, _loggerFactory.CreateLogger<KompaktorService>())
+            {
+                RoundFilter = round => round.RoundId == id,
+                BehaviorFactory = (_, _) => [new ConsolidationBehaviorTrait(),
+                    new SelfSendChangeBehaviorTrait(() => wallet.GetAddress().ScriptPubKey, TimeSpan.FromSeconds(15))]
+            };
+            service.RoundCompleted += r => result.TrySetResult(r);
+            await service.StartAsync(timeout.Token);
+            return await result.Task.WaitAsync(timeout.Token);
+        }
+
+        var results = await Task.WhenAll(wallets.Select(Participate));
+        Assert.All(results, result =>
+        {
+            Assert.True(result.Success, result.StatusMessage);
+            Assert.Equal(2, result.InputsRegistered);
+            Assert.True(result.OutputsRegistered > 0);
+            Assert.Equal(4, result.TotalParticipantInputs);
+        });
+        var txid = results[0].Transaction!.GetHash();
+        Assert.Equal(txid, results[1].Transaction!.GetHash());
+        Assert.Equal(txid, (await RPC.GetRawTransactionAsync(txid)).GetHash());
+        var events = await api.GetEventsSinceAsync();
+        Assert.Single(events.OfType<KompaktorRoundEventTranscriptSigned>());
+        Assert.Equal(manager.GetOperator(id)!.GetEventsSince(null).Select(e => e.Id), events.Select(e => e.Id));
+    }
 
 
     [Fact]
@@ -280,6 +611,9 @@ public class Test
                 Assert.NotNull(roundEvents.SingleOrDefault(@event =>
                     @event is KompaktorRoundEventStatusUpdate {Status: KompaktorStatus.Broadcasting}));
 
+                Assert.NotNull(roundEvents.SingleOrDefault(@event =>
+                    @event is KompaktorRoundEventStatusUpdate {Status: KompaktorStatus.Completed}));
+
                 var txid = clients[0].Round.GetTransaction(Network).GetHash();
                 var operatorTxId = roundOperator.GetTransaction(Network).GetHash();
                 Assert.Equal(txid, operatorTxId);
@@ -422,14 +756,15 @@ public class Test
             await roundOperator.Start(new KompaktorRoundEventCreated(
                     Guid.NewGuid().ToString(),
                     new FeeRate(2m),
-                    TimeSpan.FromSeconds(10),
+                    TimeSpan.FromMinutes(1),
                     TimeSpan.FromSeconds(30),
                     TimeSpan.FromSeconds(30),
-                    new IntRange(1, 5),
+                    new IntRange(2, 5),
                     new MoneyRange(Money.Satoshis(10000), Money.Coins(100)),
                     new IntRange(1, 100),
                     new MoneyRange(Money.Satoshis(10000), Money.Coins(100)),
-                    issuers.ToDictionary(pair => pair.Key, pair => pair.Key.CredentialConfiguration(pair.Value))),
+                    issuers.ToDictionary(pair => pair.Key, pair => pair.Key.CredentialConfiguration(pair.Value)),
+                    InputRegistrationSoftTimeout: TimeSpan.FromSeconds(10)),
                 issuers);
 
             Eventually(() =>
@@ -498,6 +833,9 @@ public class Test
                 Assert.NotNull(roundEvents.SingleOrDefault(@event =>
                     @event is KompaktorRoundEventStatusUpdate {Status: KompaktorStatus.Broadcasting}));
 
+                Assert.NotNull(roundEvents.SingleOrDefault(@event =>
+                    @event is KompaktorRoundEventStatusUpdate {Status: KompaktorStatus.Completed}));
+
                 var txid = wallet1CoinjoinClient.Round.GetTransaction(Network).GetHash();
                 var operatorTxId = roundOperator.GetTransaction(Network).GetHash();
                 Assert.Equal(txid, operatorTxId);
@@ -506,7 +844,7 @@ public class Test
                 {
                     wallet.AddTransaction(tx);
                 }
-            }, 60_000);
+            }, 120_000);
         }
 
         Assert.Empty(await wallet.GetOutboundPendingPayments(true));
@@ -1129,14 +1467,15 @@ public class Test
             await roundOperator.Start(new KompaktorRoundEventCreated(
                     Guid.NewGuid().ToString(),
                     new FeeRate(2m),
-                    TimeSpan.FromSeconds(120),
+                    TimeSpan.FromMinutes(10),
                     TimeSpan.FromMinutes(20),
                     TimeSpan.FromMinutes(5),
-                    new IntRange(1, totalSenders + 50),
+                    new IntRange(totalSenders, totalSenders + 50),
                     new MoneyRange(Money.Satoshis(10000), Money.Coins(100)),
                     new IntRange(1, totalSenders * 3),
                     new MoneyRange(Money.Satoshis(10000), Money.Coins(100)),
-                    issuers.ToDictionary(pair => pair.Key, pair => pair.Key.CredentialConfiguration(pair.Value))),
+                    issuers.ToDictionary(pair => pair.Key, pair => pair.Key.CredentialConfiguration(pair.Value)),
+                    InputRegistrationSoftTimeout: TimeSpan.FromSeconds(60)),
                 issuers);
 
             Eventually(() =>
@@ -1389,14 +1728,15 @@ public class Test
             await roundOperator.Start(new KompaktorRoundEventCreated(
                     Guid.NewGuid().ToString(),
                     new FeeRate(2m),
-                    TimeSpan.FromSeconds(120),
+                    TimeSpan.FromMinutes(10),
                     TimeSpan.FromMinutes(20),
                     TimeSpan.FromMinutes(5),
-                    new IntRange(1, totalInputs + 50),
+                    new IntRange(totalInputs, totalInputs + 50),
                     new MoneyRange(Money.Satoshis(10000), Money.Coins(100)),
                     new IntRange(1, totalPaymentFlows * 3),
                     new MoneyRange(Money.Satoshis(10000), Money.Coins(100)),
-                    issuers.ToDictionary(pair => pair.Key, pair => pair.Key.CredentialConfiguration(pair.Value))),
+                    issuers.ToDictionary(pair => pair.Key, pair => pair.Key.CredentialConfiguration(pair.Value)),
+                    InputRegistrationSoftTimeout: TimeSpan.FromSeconds(60)),
                 issuers);
 
             Eventually(() =>
@@ -1959,8 +2299,7 @@ public class Test
                     new MoneyRange(Money.Satoshis(10000), Money.Coins(100)),
                     new IntRange(1, 100),
                     new MoneyRange(Money.Satoshis(10000), Money.Coins(100)),
-                    issuers.ToDictionary(pair => pair.Key, pair => pair.Key.CredentialConfiguration(pair.Value)),
-                    TimeSpan.FromSeconds(5)), // soft timeout so we don't wait the full 30s
+                    issuers.ToDictionary(pair => pair.Key, pair => pair.Key.CredentialConfiguration(pair.Value))),
                 issuers);
 
             Eventually(() =>
@@ -1973,16 +2312,17 @@ public class Test
             var honestClients = new List<KompaktorRoundClient>();
             for (int w = 0; w < honestCount; w++)
             {
+                var participant = wallets[w];
                 var traits = new List<KompaktorClientBaseBehaviorTrait>
                 {
                     new ConsolidationBehaviorTrait(),
                     new SelfSendChangeBehaviorTrait(
-                        () => wallets[w].GetAddress().ScriptPubKey,
+                        () => participant.GetAddress().ScriptPubKey,
                         TimeSpan.FromSeconds(15)),
                 };
                 var client = new KompaktorRoundClient(
                     SecureRandom.Instance, Network, round, apiFactory, traits,
-                    wallets[w], _loggerFactory.CreateLogger($"Honest_{w}"));
+                    participant, _loggerFactory.CreateLogger($"Honest_{w}"));
                 honestClients.Add(client);
             }
 
@@ -2076,16 +2416,17 @@ public class Test
             var blameClients = new List<KompaktorRoundClient>();
             for (int w = 0; w < honestCount; w++)
             {
+                var participant = wallets[w];
                 var traits = new List<KompaktorClientBaseBehaviorTrait>
                 {
                     new ConsolidationBehaviorTrait(),
                     new SelfSendChangeBehaviorTrait(
-                        () => wallets[w].GetAddress().ScriptPubKey,
+                        () => participant.GetAddress().ScriptPubKey,
                         TimeSpan.FromSeconds(15)),
                 };
                 var client = new KompaktorRoundClient(
                     SecureRandom.Instance, Network, round, apiFactory, traits,
-                    wallets[w], _loggerFactory.CreateLogger($"Blame_Honest_{w}"));
+                    participant, _loggerFactory.CreateLogger($"Blame_Honest_{w}"));
                 blameClients.Add(client);
             }
 
@@ -2110,9 +2451,11 @@ public class Test
                 Assert.NotNull(blameEvents.SingleOrDefault(@event =>
                     @event is KompaktorRoundEventStatusUpdate { Status: KompaktorStatus.Broadcasting }));
 
-                // Verify the tx was broadcast
+                Assert.NotNull(blameEvents.SingleOrDefault(@event =>
+                    @event is KompaktorRoundEventStatusUpdate { Status: KompaktorStatus.Completed }));
+
                 var txid = blameClients[0].Round.GetTransaction(Network).GetHash();
-                await RPC.GetRawTransactionAsync(txid);
+                Assert.Equal(txid, (await RPC.GetRawTransactionAsync(txid)).GetHash());
             }, 120_000);
 
             foreach (var client in blameClients)

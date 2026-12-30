@@ -14,6 +14,14 @@ public interface IBlockchainBackend : IAsyncDisposable
     // UTXO queries
     Task<UtxoInfo?> GetUtxoAsync(OutPoint outpoint, CancellationToken ct = default);
     Task<IList<UtxoInfo>> GetUtxosForScriptAsync(Script scriptPubKey, CancellationToken ct = default);
+    async Task<ILookup<Script, UtxoInfo>> GetUtxosForScriptsAsync(IEnumerable<Script> scripts, CancellationToken ct = default)
+    {
+        var utxos = new List<UtxoInfo>();
+        foreach (var script in scripts.Distinct())
+            utxos.AddRange(await GetUtxosForScriptAsync(script, ct));
+        return utxos.ToLookup(u => u.TxOut.ScriptPubKey);
+    }
+
     Task<Transaction?> GetTransactionAsync(uint256 txId, CancellationToken ct = default);
 
     // Broadcasting

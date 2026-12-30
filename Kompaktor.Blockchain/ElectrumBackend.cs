@@ -24,32 +24,47 @@ public class ElectrumBackend : IBlockchainBackend
         _options = options;
     }
 
-    public bool IsConnected => _client is not null;
+    public bool IsConnected => _client?.IsConnected == true;
 
     public async Task ConnectAsync(CancellationToken ct = default)
     {
-        _tcp = new TcpClient();
-        await _tcp.ConnectAsync(_options.Host, _options.Port, ct);
-
-        Stream stream = _tcp.GetStream();
-        if (_options.UseSsl)
+        if (IsConnected) return;
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(15));
+        var tcp = new TcpClient();
+        ElectrumClient? client = null;
+        try
         {
-            var sslStream = new SslStream(stream, false);
-            await sslStream.AuthenticateAsClientAsync(_options.Host);
-            stream = sslStream;
+            await tcp.ConnectAsync(_options.Host, _options.Port, timeout.Token);
+            Stream stream = tcp.GetStream();
+            if (_options.UseSsl)
+            {
+                var sslStream = new SslStream(stream, false);
+                await sslStream.AuthenticateAsClientAsync(
+                    new SslClientAuthenticationOptions { TargetHost = _options.Host }, timeout.Token);
+                stream = sslStream;
+            }
+
+            client = new ElectrumClient(stream);
+            await client.RequestAsync("server.version", ["Kompaktor", "1.4"], timeout.Token);
+            client.OnNotification += HandleNotification;
+            var header = await client.RequestAsync("blockchain.headers.subscribe", [], timeout.Token);
+            _latestHeight = header.GetProperty("height").GetInt32();
+        }
+        catch
+        {
+            client?.Dispose();
+            tcp.Dispose();
+            throw;
         }
 
-        _client = new ElectrumClient(stream);
-
-        // Handshake
-        await _client.RequestAsync("server.version", ["Kompaktor", "1.4"], ct);
-
-        // Subscribe to headers for block height tracking
-        _client.OnNotification += HandleNotification;
-        var headerResult = await _client.RequestAsync("blockchain.headers.subscribe", [], ct);
-        if (headerResult.TryGetProperty("height", out var h))
-            _latestHeight = h.GetInt32();
+        _client?.Dispose();
+        _tcp?.Dispose();
+        _tcp = tcp;
+        _client = client;
     }
+
+    private ElectrumClient Client => _client ?? throw new IOException("Electrum is disconnected.");
 
     public async Task<UtxoInfo?> GetUtxoAsync(OutPoint outpoint, CancellationToken ct = default)
     {
@@ -58,7 +73,7 @@ public class ElectrumBackend : IBlockchainBackend
 
         var txOut = tx.Outputs[(int)outpoint.N];
         var scriptHash = ToElectrumScriptHash(txOut.ScriptPubKey);
-        var unspent = await _client!.RequestAsync("blockchain.scripthash.listunspent", [scriptHash], ct);
+        var unspent = await Client.RequestAsync("blockchain.scripthash.listunspent", [scriptHash], ct);
 
         foreach (var item in unspent.EnumerateArray())
         {
@@ -78,7 +93,7 @@ public class ElectrumBackend : IBlockchainBackend
     public async Task<IList<UtxoInfo>> GetUtxosForScriptAsync(Script scriptPubKey, CancellationToken ct = default)
     {
         var scriptHash = ToElectrumScriptHash(scriptPubKey);
-        var result = await _client!.RequestAsync("blockchain.scripthash.listunspent", [scriptHash], ct);
+        var result = await Client.RequestAsync("blockchain.scripthash.listunspent", [scriptHash], ct);
         var utxos = new List<UtxoInfo>();
 
         foreach (var item in result.EnumerateArray())
@@ -103,7 +118,7 @@ public class ElectrumBackend : IBlockchainBackend
     {
         try
         {
-            var hex = await _client!.RequestAsync("blockchain.transaction.get", [txId.ToString()], ct);
+            var hex = await Client.RequestAsync("blockchain.transaction.get", [txId.ToString()], ct);
             return Transaction.Parse(hex.GetString()!, Network.Main); // Raw hex is network-agnostic
         }
         catch (ElectrumException)
@@ -114,7 +129,7 @@ public class ElectrumBackend : IBlockchainBackend
 
     public async Task<uint256> BroadcastAsync(Transaction tx, CancellationToken ct = default)
     {
-        var result = await _client!.RequestAsync("blockchain.transaction.broadcast", [tx.ToHex()], ct);
+        var result = await Client.RequestAsync("blockchain.transaction.broadcast", [tx.ToHex()], ct);
         return uint256.Parse(result.GetString()!);
     }
 
@@ -122,7 +137,7 @@ public class ElectrumBackend : IBlockchainBackend
     {
         var scriptHash = ToElectrumScriptHash(scriptPubKey);
         _scriptHashToScript[scriptHash] = scriptPubKey;
-        await _client!.RequestAsync("blockchain.scripthash.subscribe", [scriptHash], ct);
+        await Client.RequestAsync("blockchain.scripthash.subscribe", [scriptHash], ct);
     }
 
     public Task UnsubscribeAddressAsync(Script scriptPubKey, CancellationToken ct = default)
@@ -136,7 +151,7 @@ public class ElectrumBackend : IBlockchainBackend
 
     public async Task<FeeRate> EstimateFeeAsync(int confirmationTarget = 6, CancellationToken ct = default)
     {
-        var result = await _client!.RequestAsync("blockchain.estimatefee", [confirmationTarget], ct);
+        var result = await Client.RequestAsync("blockchain.estimatefee", [confirmationTarget], ct);
         var btcPerKb = result.GetDouble();
         if (btcPerKb < 0) btcPerKb = 0.00001; // Fallback minimum
         return new FeeRate(Money.Coins((decimal)btcPerKb));
@@ -145,10 +160,11 @@ public class ElectrumBackend : IBlockchainBackend
     public Task<int> GetBlockHeightAsync(CancellationToken ct = default) =>
         Task.FromResult(_latestHeight);
 
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync()
     {
         _client?.Dispose();
         _tcp?.Dispose();
+        return ValueTask.CompletedTask;
     }
 
     private void HandleNotification(string method, JsonElement parameters)

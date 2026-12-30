@@ -1,7 +1,9 @@
 ﻿using System.Text.Json;
 using System.Text.Json.Serialization;
+using NBullet;
 using WabiSabi;
 using WabiSabi.CredentialRequesting;
+using WabiSabi.Crypto;
 using WabiSabi.Crypto.ZeroKnowledge;
 
 namespace Kompaktor.JsonConverters;
@@ -21,21 +23,34 @@ public class CredentialsRequestJsonConverter : JsonConverter<ICredentialsRequest
             throw new JsonException("Expected StartObject");
         }
 
-        long delta = 0;
+        long? delta = null;
         CredentialPresentation[]? presentations = null;
         IssuanceRequest[]? requests = null;
         Proof[]? proofs = null;
+        ReciprocalProof[]? ranges = null;
 
         while (reader.Read())
         {
             if (reader.TokenType == JsonTokenType.EndObject)
             {
-                if (delta == 0 && presentations is null)
+                if (requests is null || proofs is null)
+                    throw new JsonException("Missing credential requests or proofs.");
+
+                if (ranges is not null)
                 {
-                    return new ZeroCredentialsRequest(requests!, proofs!);
+                    if (delta is null || presentations is null || ranges.Length != requests.Length ||
+                        ranges.Any(p => p is null))
+                        throw new JsonException("Incomplete Bulletproof credential request.");
+                    return new BulletproofRealCredentialsRequest(delta.Value, presentations, requests, proofs, ranges);
                 }
 
-                return new RealCredentialsRequest(delta, presentations!, requests!, proofs!);
+                if (delta.GetValueOrDefault() == 0 && presentations is null)
+                {
+                    return new ZeroCredentialsRequest(requests, proofs);
+                }
+
+                return new RealCredentialsRequest(delta.GetValueOrDefault(),
+                    presentations ?? throw new JsonException("Missing credential presentations."), requests, proofs);
             }
 
             if (reader.TokenType != JsonTokenType.PropertyName)
@@ -59,6 +74,11 @@ public class CredentialsRequestJsonConverter : JsonConverter<ICredentialsRequest
                 case nameof(ZeroCredentialsRequest.Proofs):
                     proofs = reader.Deserialize<Proof[]>(options);
                     break;
+                case nameof(BulletproofRealCredentialsRequest.BulletproofRangeProofs):
+                    if (ranges is not null)
+                        throw new JsonException("Duplicate range proofs.");
+                    ranges = reader.Deserialize<ReciprocalProof[]>(options) ?? throw new JsonException("Missing range proofs.");
+                    break;
                 default:
                     reader.Skip();
                     break;
@@ -80,11 +100,13 @@ public class CredentialsRequestJsonConverter : JsonConverter<ICredentialsRequest
 
             writer.WriteProperty(nameof(ICredentialsRequest.Requested), value.Requested, options);
             writer.WriteProperty(nameof(ICredentialsRequest.Proofs), value.Proofs, options);
-            if (value is RealCredentialsRequest real)
+            if (value is RealCredentialsRequest or BulletproofRealCredentialsRequest)
             {
-                writer.WriteNumber(nameof(RealCredentialsRequest.Delta), real.Delta);
+                writer.WriteNumber(nameof(ICredentialsRequest.Delta), value.Delta);
                 writer.WriteProperty(nameof(RealCredentialsRequest.Presented), value.Presented, options);
             }
+            if (value is BulletproofRealCredentialsRequest bp)
+                writer.WriteProperty(nameof(bp.BulletproofRangeProofs), bp.BulletproofRangeProofs, options);
 
             writer.WriteEndObject();
         }

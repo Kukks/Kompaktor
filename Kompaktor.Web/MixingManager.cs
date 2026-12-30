@@ -22,8 +22,11 @@ public class MixingManager : IAsyncDisposable
     private readonly ILogger<MixingManager> _logger;
     private readonly DashboardEventBus _eventBus;
 
-    private KompaktorService? _service;
-    private readonly Lock _lock = new();
+    private volatile KompaktorService? _service;
+    private readonly SemaphoreSlim _lifecycle = new(1, 1);
+    private IServiceScope? _session;
+    private IServiceScope? _paymentScope;
+    private KompaktorHdWallet? _wallet;
 
     public bool IsRunning => _service?.IsRunning == true;
     public int CompletedRounds => _service?.CompletedRounds ?? 0;
@@ -69,6 +72,10 @@ public class MixingManager : IAsyncDisposable
         }
     }
 
+    internal RoundFlow? ActiveRoundFlow => _service?.ActiveRound?.Round is { } current
+        ? RoundFlow.Read(current)
+        : null;
+
     public string[]? ActiveMixingOutpoints
     {
         get
@@ -93,14 +100,33 @@ public class MixingManager : IAsyncDisposable
 
     public async Task<string> StartAsync(string passphrase, Uri coordinatorUri, TorOptions? torOptions = null, bool allowUnconfirmedCoinjoinReuse = false, string? profileOverride = null)
     {
-        lock (_lock)
+        await _lifecycle.WaitAsync();
+        try
         {
-            if (_service?.IsRunning == true)
-                return "Already running";
-        }
+            if (IsRunning) return "Already running";
+            if (_session is not null) await CloseSessionAsync();
 
-        // Open the wallet with the passphrase
-        using var scope = _services.CreateScope();
+            _session = _services.CreateScope();
+            try
+            {
+                return await StartSessionAsync(_session, passphrase, coordinatorUri, torOptions,
+                    allowUnconfirmedCoinjoinReuse, profileOverride);
+            }
+            catch
+            {
+                await CloseSessionAsync();
+                throw;
+            }
+        }
+        finally
+        {
+            _lifecycle.Release();
+        }
+    }
+
+    private async Task<string> StartSessionAsync(IServiceScope scope, string passphrase, Uri coordinatorUri,
+        TorOptions? torOptions, bool allowUnconfirmedCoinjoinReuse, string? profileOverride)
+    {
         var db = scope.ServiceProvider.GetRequiredService<WalletDbContext>();
         var walletEntity = await db.Wallets.FirstOrDefaultAsync();
         if (walletEntity is null)
@@ -114,11 +140,12 @@ public class MixingManager : IAsyncDisposable
             : string.IsNullOrWhiteSpace(walletEntity.MixingProfile) ? "Balanced" : walletEntity.MixingProfile;
 
         var wallet = await KompaktorHdWallet.OpenAsync(db, walletEntity.Id, _network, passphrase);
+        _wallet = wallet;
+        wallet.SetBlockchainBackend(scope.ServiceProvider.GetRequiredService<Blockchain.IBlockchainBackend>());
         wallet.AllowUnconfirmedCoinjoinReuse = allowUnconfirmedCoinjoinReuse;
         var coinSelector = new WalletCoinSelector(db);
         var scoringWallet = new ScoringWalletAdapter(wallet, coinSelector, wallet.WalletId,
             includeUnconfirmedCoinjoinOutputs: allowUnconfirmedCoinjoinReuse);
-        var recorder = new CoinJoinRecorder(db, wallet.WalletId);
 
         // Load persistent intersection attack tracking
         var roundHistoryTracker = new PersistentRoundHistoryTracker(db, wallet.WalletId);
@@ -140,40 +167,38 @@ public class MixingManager : IAsyncDisposable
             CircuitFactory = circuitFactory
         };
 
-        var paymentManager = new WalletPaymentManager(db, wallet.WalletId, _network);
+        // Inbound payments can commit while the wallet is selecting change.
+        _paymentScope = _services.CreateScope();
+        var paymentDb = _paymentScope.ServiceProvider.GetRequiredService<WalletDbContext>();
+        var paymentManager = new WalletPaymentManager(paymentDb, wallet.WalletId, _network);
 
         var service = new KompaktorService(options, scoringWallet, _logger, roundHistoryTracker);
 
         service.BehaviorFactory = (round, factory) =>
         {
+            db.ChangeTracker.Clear();
+            paymentDb.ChangeTracker.Clear();
             var api = factory.Create();
             var messagingApi = new KompaktorMessagingApi(_logger, round, api);
             return BuildTraitsForProfile(profile, wallet, paymentManager, messagingApi);
         };
 
+        service.RoundResultHandler = async result =>
+        {
+            if (!result.Success || result.Transaction is null) return;
+
+            using var recording = _services.CreateScope();
+            var historyDb = recording.ServiceProvider.GetRequiredService<WalletDbContext>();
+            var recorder = new CoinJoinRecorder(historyDb, wallet.WalletId);
+            await recorder.RecordRoundAsync(
+                result.RoundId, result.Transaction,
+                result.OurInputOutpoints!, result.OurOutputScripts!,
+                result.TotalParticipantInputs);
+            await RecordPrivacySnapshotAsync(historyDb, new WalletCoinSelector(historyDb), wallet.WalletId);
+        };
+
         service.RoundCompleted += result =>
         {
-            if (result.Success && result.Transaction is not null)
-            {
-                _ = Task.Run(async () =>
-                {
-                    try
-                    {
-                        await recorder.RecordRoundAsync(
-                            result.RoundId, result.Transaction,
-                            result.OurInputOutpoints!, result.OurOutputScripts!,
-                            result.TotalParticipantInputs);
-
-                        // Record privacy snapshot after successful round
-                        await RecordPrivacySnapshotAsync(db, coinSelector, wallet.WalletId);
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogError(ex, "Failed to record completed round {RoundId}", result.RoundId);
-                    }
-                });
-            }
-
             LastRoundStatus = result.Success ? "Completed" : "Failed";
             LastRoundFailureReason = result.FailureReason == RoundFailureReason.None
                 ? null
@@ -187,12 +212,8 @@ public class MixingManager : IAsyncDisposable
             _eventBus.Publish("privacy");
         };
 
+        _service = service;
         await service.StartAsync();
-
-        lock (_lock)
-        {
-            _service = service;
-        }
 
         CoordinatorUri = coordinatorUri;
         TorEnabled = torOptions is not null;
@@ -217,11 +238,7 @@ public class MixingManager : IAsyncDisposable
     {
         var spec = MixingProfileCatalog.Get(profile);
 
-        var traits = new List<KompaktorClientBaseBehaviorTrait>
-        {
-            new ConsolidationBehaviorTrait(spec.ConsolidationThreshold),
-            new SelfSendChangeBehaviorTrait(wallet.GetChangeScript, TimeSpan.FromSeconds(spec.SelfSendDelaySeconds)),
-        };
+        var traits = new List<KompaktorClientBaseBehaviorTrait>();
 
         if (spec.InteractivePaymentsEnabled)
         {
@@ -229,27 +246,47 @@ public class MixingManager : IAsyncDisposable
             traits.Add(new InteractivePaymentReceiverBehaviorTrait(paymentManager, messagingApi));
         }
 
+        // Selection runs in order. Reserve payment inputs before consolidation takes the rest.
+        traits.Add(new ConsolidationBehaviorTrait(spec.ConsolidationThreshold));
+        traits.Add(new SelfSendChangeBehaviorTrait(wallet.GetChangeScript, TimeSpan.FromSeconds(spec.SelfSendDelaySeconds)));
         return traits;
     }
 
     public async Task<string> StopAsync()
     {
-        KompaktorService? service;
-        lock (_lock)
+        await _lifecycle.WaitAsync();
+        try
         {
-            service = _service;
-            _service = null;
+            if (_session is null) return "Not running";
+
+            await CloseSessionAsync();
+            _eventBus.Publish("mixing");
+            _logger.LogInformation("Auto-mixing stopped");
+            return "Stopped";
         }
+        finally
+        {
+            _lifecycle.Release();
+        }
+    }
 
-        if (service is null)
-            return "Not running";
-
-        await service.StopAsync();
-        await service.DisposeAsync();
-
-        _eventBus.Publish("mixing");
-        _logger.LogInformation("Auto-mixing stopped");
-        return "Stopped";
+    private async Task CloseSessionAsync()
+    {
+        try
+        {
+            if (_service is not null)
+                await _service.DisposeAsync();
+        }
+        finally
+        {
+            _service = null;
+            _wallet?.Close();
+            _wallet = null;
+            _paymentScope?.Dispose();
+            _paymentScope = null;
+            _session?.Dispose();
+            _session = null;
+        }
     }
 
     private async Task RecordPrivacySnapshotAsync(WalletDbContext db, WalletCoinSelector coinSelector, string walletId)
@@ -282,11 +319,7 @@ public class MixingManager : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        if (_service is not null)
-        {
-            await _service.DisposeAsync();
-            _service = null;
-        }
+        await StopAsync();
     }
 }
 
@@ -318,37 +351,28 @@ public static class MixingProfileCatalog
             ConsolidationThreshold: 10,
             SelfSendDelaySeconds: 30,
             InteractivePaymentsEnabled: true,
-            Description: "Default: 10 inputs/round, 30s self-send change delay, interactive payments on."),
+            Description: "Targets 10 inputs per round and processes queued payments."),
 
-        // Privacy-focused: smaller consolidation target (fewer inputs per
-        // round = more rounds = more unlinkability), longer self-send delay
-        // so change doesn't immediately reattach.
         new(
             "PrivacyFocused",
             ConsolidationThreshold: 5,
             SelfSendDelaySeconds: 60,
             InteractivePaymentsEnabled: true,
-            Description: "Smaller batches (5/round) and longer self-send delay so change does not reattach; interactive payments on."),
+            Description: "Targets smaller batches of 5 inputs per round and processes queued payments."),
 
-        // Consolidator: aggressively pull inputs into one round so the
-        // wallet ends up with fewer, larger UTXOs. Interactive payments
-        // off since they compete for slots with consolidation goals.
         new(
             "Consolidator",
             ConsolidationThreshold: 25,
             SelfSendDelaySeconds: 30,
             InteractivePaymentsEnabled: false,
-            Description: "Aggressively pulls inputs (25/round) into fewer larger UTXOs; interactive payments off so they do not compete for slots."),
+            Description: "Targets 25 inputs per round and leaves standard and interactive payments queued."),
 
-        // Payments: interactive-payment heavy workflow. Consolidation
-        // kept conservative so coin-selection doesn't steal slots from
-        // outgoing payments queued by the user.
         new(
             "Payments",
             ConsolidationThreshold: 5,
             SelfSendDelaySeconds: 30,
             InteractivePaymentsEnabled: true,
-            Description: "5 inputs/round with interactive payment slots prioritised for outgoing peer-to-peer transfers."),
+            Description: "Processes queued payments before combining spare coins, with a target of 5 inputs per round."),
     };
 
     public static readonly IReadOnlyList<string> Names = All.Select(p => p.Name).ToArray();

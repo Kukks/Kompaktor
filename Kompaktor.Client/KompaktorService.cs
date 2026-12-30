@@ -148,6 +148,8 @@ public class KompaktorService : IAsyncDisposable
     /// </summary>
     public event Action<KompaktorRoundResult>? RoundCompleted;
 
+    public Func<KompaktorRoundResult, Task>? RoundResultHandler { get; set; }
+
     public KompaktorService(
         KompaktorServiceOptions options,
         IKompaktorWalletInterface wallet,
@@ -227,6 +229,12 @@ public class KompaktorService : IAsyncDisposable
 
                 // Participate in the round
                 var result = await ParticipateInRoundAsync(roundInfo, ct);
+
+                if (RoundResultHandler is { } handleResult)
+                {
+                    try { await handleResult(result); }
+                    catch (Exception ex) { _logger.LogError(ex, "Failed to process result for round {RoundId}", result.RoundId); }
+                }
 
                 // Update counters
                 if (result.Success)

@@ -2,6 +2,7 @@
 using NBitcoin;
 using NBitcoin.Secp256k1;
 using WabiSabi;
+using WabiSabi.CredentialRequesting;
 using WabiSabi.Crypto;
 using WabiSabi.Crypto.Groups;
 using WabiSabi.Crypto.ZeroKnowledge;
@@ -16,6 +17,11 @@ namespace Kompaktor.JsonConverters;
 [JsonSerializable(typeof(CredentialPresentation))]
 [JsonSerializable(typeof(IssuanceRequest))]
 [JsonSerializable(typeof(Proof))]
+[JsonSerializable(typeof(ICredentialsRequest))]
+[JsonSerializable(typeof(CredentialPresentation[]))]
+[JsonSerializable(typeof(IssuanceRequest[]))]
+[JsonSerializable(typeof(Proof[]))]
+[JsonSerializable(typeof(NBullet.ReciprocalProof[]))]
 [JsonSerializable(typeof(CredentialIssuerParameters))]
 [JsonSerializable(typeof(Coin))]
 [JsonSerializable(typeof(TxOut))]
@@ -41,7 +47,7 @@ internal partial class SourceGenerationContext : JsonSerializerContext
         new CredentialsRequestJsonConverter(),
 
         new CredentialsResponseJsonConverter(),
-
+        new FeeRateJsonConverter(),
 
         new GroupElementJsonConverter(),
         new GroupElementVectorJsonConverter(),
@@ -53,6 +59,7 @@ internal partial class SourceGenerationContext : JsonSerializerContext
         new PrivKeyJsonConverter(),
 
         new ProofJsonConverter(),
+        new RangeProofJsonConverter(),
 
         new ScalarJsonConverter(),
         new ScalarVectorJsonConverter(),

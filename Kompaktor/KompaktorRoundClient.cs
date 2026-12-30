@@ -69,7 +69,7 @@ public class KompaktorRoundClient : IDisposable
         Logger.LogInformation($"{_behaviorTraits.Count} behavior traits started");
         _statusChannel =
             Channel.CreateBounded<KompaktorStatus>(Enum.GetValues<KompaktorStatus>().Length);
-        _cts = new CancellationTokenSource();
+        _cts = CancellationTokenSource.CreateLinkedTokenSource(round.Lifetime);
         // round.NewEvent
         // _ = HandleEvents(round.Subscribe(_cts.Token));
         round.NewEvent += RoundOnNewEvent;
@@ -79,9 +79,9 @@ public class KompaktorRoundClient : IDisposable
 
     private Task RoundOnNewEvent(object sender, KompaktorRoundEvent roundEvent)
     {
-        if (roundEvent is KompaktorRoundEventStatusUpdate statusUpdate)
-            StatusChanged?.Invoke(this, statusUpdate.Status);
-        return Task.CompletedTask;
+        return roundEvent is KompaktorRoundEventStatusUpdate statusUpdate
+            ? StatusChanged.InvokeSafeAsync(this, statusUpdate.Status, Logger, nameof(StatusChanged))
+            : Task.CompletedTask;
     }
 
     public Task PhasesTask { get; }
@@ -94,8 +94,14 @@ public class KompaktorRoundClient : IDisposable
         .SelectMany(identity => identity.SpentCredentials.Select(mac => mac.Serial()))
         .Concat(AllocatedCredentials.Keys).ToHashSet();
 
-    public BlindedCredential[] AvailableCredentials => AllCredentials.Where(kvp => !SpentCredentials.Contains(kvp.Key))
-        .Select(kvp => kvp.Value).ToArray();
+    public BlindedCredential[] AvailableCredentials
+    {
+        get
+        {
+            var spent = SpentCredentials;
+            return AllCredentials.Where(kvp => !spent.Contains(kvp.Key)).Select(kvp => kvp.Value).ToArray();
+        }
+    }
 
     public ConcurrentHashSet<KompaktorIdentity> Identities { get; set; } = new();
 
@@ -203,6 +209,8 @@ public class KompaktorRoundClient : IDisposable
         }
 
         _cts.Cancel();
+        foreach (var api in Identities.Select(i => i.Api).Distinct().OfType<IDisposable>())
+            api.Dispose();
         Round.NewEvent -= RoundOnNewEvent;
         StatusChanged = null;
     }
@@ -244,7 +252,7 @@ public class KompaktorRoundClient : IDisposable
     public event AsyncEventHandler? FinishedOutputRegistration;
     public event AsyncEventHandler? FinishedCoinRegistration;
 
-    public Dictionary<KompaktorClientBaseBehaviorTrait, bool> DoNotSignKillSwitches { get; } = new();
+    public ConcurrentDictionary<KompaktorClientBaseBehaviorTrait, bool> DoNotSignKillSwitches { get; } = new();
 
     private async Task ProcessStatuses()
     {
@@ -314,11 +322,10 @@ public class KompaktorRoundClient : IDisposable
                     await FinishedCoinSelection.InvokeSafeAsync(this, Logger, nameof(FinishedCoinSelection));
                     Logger.LogInformation($"Finished coin selection. Selected {AllocatedSelectedCoins.Count} coins");
                     await RegisterCoins();
+                    await ConnectRegisteredInputs();
                     await FinishedCoinRegistration.InvokeSafeAsync(this, Logger, nameof(FinishedCoinRegistration));
 
                     Logger.LogInformation($"Finished coin registration. Registered {Identities.Count} identities");
-                    // Establish persistent connections for all registered inputs
-                    ConnectRegisteredInputs();
                     break;
                 case KompaktorStatus.OutputRegistration:
                     Logger.LogInformation($"Starting output registration");
@@ -819,7 +826,7 @@ public class KompaktorRoundClient : IDisposable
     /// Establishes persistent connections for all identities that registered inputs.
     /// The connection stays open until the round completes or the client disposes.
     /// </summary>
-    private void ConnectRegisteredInputs()
+    private async Task ConnectRegisteredInputs()
     {
         var toConnect = Identities
             .Where(identity => identity.RegisteredInputs?.Any() is true && identity.Secret is not null)
@@ -831,17 +838,11 @@ public class KompaktorRoundClient : IDisposable
             return;
         }
 
-        foreach (var identity in toConnect)
+        await Task.WhenAll(toConnect.Select(async identity =>
         {
-            try
-            {
-                identity.Api.Connect(identity.Secret!);
-            }
-            catch (Exception e)
-            {
-                Logger.LogException($"Failed to connect for {identity.Secret}", e);
-            }
-        }
+            if (!await identity.Api.ConnectAsync(identity.Secret!, _cts.Token))
+                throw new InvalidOperationException("The coordinator declined an input connection.");
+        }));
         Logger.LogInformation($"Established {toConnect.Count} persistent connections");
     }
 
@@ -883,13 +884,9 @@ public class KompaktorRoundClient : IDisposable
     
     private async Task RegisterOutputs()
     {
-        
-        
-        
+        await OutputRegistrationLock.WaitAsync(_cts.Token);
         try
         {
-            await OutputRegistrationLock.WaitAsync(_cts.Token);
-
             if (Round.Status != KompaktorStatus.OutputRegistration)
                 return;
             if (RemainingPlannedOutputs().Length == 0)
@@ -1050,11 +1047,6 @@ public class KompaktorRoundClient : IDisposable
         }
     }
 
-    /// <summary>
-    /// Drains leftover non-zero credentials to zero. Called when all planned outputs are registered
-    /// but credential value remains (e.g., from interactive payment senders that fell back to
-    /// non-interactive mode, leaving the receiver with excess credentials).
-    /// </summary>
     private async Task DrainLeftoverCredentials()
     {
         // Only drain if no kill switches are active — otherwise a behavior trait
@@ -1066,6 +1058,10 @@ public class KompaktorRoundClient : IDisposable
         var leftoverCreds = AvailableCredentials.Where(c => c.Value > 0).ToList();
         while (leftoverCreds.Count > 0 && !_cts.Token.IsCancellationRequested)
         {
+            // A late payment can arrive between output registration and the next change pass.
+            if (leftoverCreds.Sum(c => c.Value) >= Round.RoundEventCreated.OutputAmount.Min.Satoshi)
+                return;
+
             var batch = leftoverCreds.Take(credentialConfiguration.IssuanceIn.Max).ToList();
             leftoverCreds.RemoveRange(0, batch.Count);
 
@@ -1088,10 +1084,9 @@ public class KompaktorRoundClient : IDisposable
 
     private async Task ReadyToSign()
     {
+        await ReadyToSignLock.WaitAsync(_cts.Token);
         try
         {
-            await ReadyToSignLock.WaitAsync(_cts.Token);
-
             var toSignal = Identities.Where(identity => identity.RegisteredInputs.Any() && !identity.SignalledReady)
                 .ToList();
             if (toSignal.Count == 0)

@@ -6,6 +6,7 @@
 
     <ItemGroup>
         <PackageReference Include="Microsoft.AspNetCore.OpenApi" Version="10.0.6" />
+        <PackageReference Include="Microsoft.OpenApi" Version="2.9.0" />
         <PackageReference Include="NBitcoin" Version="7.0.46" />
     </ItemGroup>
 

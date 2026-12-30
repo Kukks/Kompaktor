@@ -25,7 +25,7 @@ public class StaticPaymentBehaviorTrait : KompaktorClientBaseBehaviorTrait
         Client.FinishedCoinRegistration += OnFinishedCoinRegistration;
     }
 
-    public PendingPayment[] Committed { get; private set; }
+    public PendingPayment[] Committed { get; private set; } = [];
     private PendingPayment[] _toFulfill;
 
     /// <summary>
@@ -146,7 +146,9 @@ public class StaticPaymentBehaviorTrait : KompaktorClientBaseBehaviorTrait
     protected override async Task OnStatusChanged(object sender, KompaktorStatus phase)
     {
         await  base.OnStatusChanged(sender, phase);
-        if(phase == KompaktorStatus.Failed)
+        if (phase == KompaktorStatus.Completed && Committed.Length > 0 && Client.GetTransaction() is { } tx)
+            await _outboundPaymentManager.CompleteOnChain(Committed.Select(p => p.Id).ToArray(), tx);
+        if (phase == KompaktorStatus.Failed)
         {
             foreach (var payment in Committed)
             {

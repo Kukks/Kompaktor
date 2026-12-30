@@ -54,28 +54,85 @@ public class WalletPaymentManagerTests : IDisposable
     public void Dispose() => _db.Dispose();
 
     [Fact]
-    public async Task CreateOutboundPayment_Interactive_GeneratesKey()
+    public async Task CreateOutboundPayment_Interactive_UsesRecipientKey()
     {
         var addr = new Key().PubKey.GetAddress(ScriptPubKeyType.TaprootBIP86, _network).ToString();
-        var entity = await _manager.CreateOutboundPaymentAsync(addr, 50_000, interactive: true);
+        var key = Convert.ToHexString(new Key().PubKey.ToBytes()[1..]);
+        var entity = await _manager.CreateOutboundPaymentAsync(addr, 50_000, interactive: true, kompaktorPubKey: key);
 
         Assert.Equal("Outbound", entity.Direction);
         Assert.Equal(50_000, entity.AmountSat);
         Assert.Equal("Pending", entity.Status);
         Assert.True(entity.IsInteractive);
-        Assert.NotNull(entity.KompaktorKeyHex);
-        Assert.True(entity.KompaktorKeyHex.Length > 0);
+        Assert.Equal(key, entity.KompaktorKeyHex);
+        await Assert.ThrowsAsync<ArgumentException>(() => _manager.CreateOutboundPaymentAsync(addr, 50_000, true));
+        await Assert.ThrowsAsync<ArgumentException>(() => _manager.CreateOutboundPaymentAsync(addr, 50_000, false, kompaktorPubKey: key));
     }
 
     [Fact]
     public async Task CreateOutboundPayment_NonInteractive_NoKey()
     {
         var addr = new Key().PubKey.GetAddress(ScriptPubKeyType.TaprootBIP86, _network).ToString();
-        var entity = await _manager.CreateOutboundPaymentAsync(addr, 25_000, interactive: false);
+        var entity = await _manager.CreateOutboundPaymentAsync(addr, 25_000);
 
         Assert.Equal("Outbound", entity.Direction);
         Assert.False(entity.IsInteractive);
         Assert.Null(entity.KompaktorKeyHex);
+    }
+
+    [Fact]
+    public async Task OnChain_completion_requires_the_whole_group_and_ignores_replays()
+    {
+        var address = new Key().PubKey.GetAddress(ScriptPubKeyType.TaprootBIP86, _network);
+        var a = await _manager.CreateOutboundPaymentAsync(address.ToString(), 20_000, interactive: false);
+        var b = await _manager.CreateOutboundPaymentAsync(address.ToString(), 30_000, interactive: false);
+        Assert.True(await _manager.Commit(a.Id));
+        Assert.True(await _manager.Commit(b.Id));
+
+        var tx = _network.CreateTransaction();
+        tx.Outputs.Add(Money.Satoshis(49_999), address);
+        tx.Outputs.Add(Money.Satoshis(60_000), new Key().PubKey.WitHash);
+        await _manager.CompleteOnChain([a.Id, b.Id], tx);
+        Assert.Equal("Committed", a.Status);
+        Assert.Equal("Committed", b.Status);
+
+        tx.Outputs[0].Value = Money.Satoshis(50_000);
+        await _manager.CompleteOnChain([a.Id, b.Id], tx);
+        var paidTx = tx.GetHash().ToString();
+        tx.LockTime = new LockTime(1);
+        await _manager.CompleteOnChain([a.Id, b.Id], tx);
+        await _manager.BreakCommitment(b.Id);
+
+        _db.ChangeTracker.Clear();
+        var payments = await _db.PendingPayments.ToListAsync();
+        Assert.Equal(2, payments.Count);
+        Assert.All(payments, p =>
+        {
+            Assert.Equal("Completed", p.Status);
+            Assert.Equal(paidTx, p.CompletedTxId);
+            Assert.NotNull(p.CompletedAt);
+            Assert.Null(p.ProofJson);
+            Assert.Equal(0, p.RetryCount);
+        });
+    }
+
+    [Fact]
+    public async Task Only_urgent_interactive_requests_can_complete_as_standard_payments()
+    {
+        var address = new Key().PubKey.GetAddress(ScriptPubKeyType.Segwit, _network);
+        using var recipient = new Key();
+        var key = Convert.ToHexString(recipient.PubKey.ToBytes()[1..]);
+        var normal = await _manager.CreateOutboundPaymentAsync(address.ToString(), 35_000, true, kompaktorPubKey: key);
+        var urgent = await _manager.CreateOutboundPaymentAsync(address.ToString(), 35_000, true, urgent: true, kompaktorPubKey: key);
+        Assert.True(await _manager.Commit(urgent.Id));
+        Assert.True(await _manager.Commit(normal.Id));
+        var tx = _network.CreateTransaction();
+        tx.Outputs.Add(Money.Satoshis(70_000), address);
+        await _manager.CompleteOnChain([normal.Id, urgent.Id], tx);
+        Assert.Equal("Committed", normal.Status);
+        Assert.Equal("Completed", urgent.Status);
+        Assert.False(urgent.IsInteractive);
+        Assert.Null(urgent.ProofJson);
     }
 
     [Fact]
@@ -228,7 +285,8 @@ public class WalletPaymentManagerTests : IDisposable
     public async Task ToProtocolPayment_InteractiveOutbound_ReturnsInteractivePendingPayment()
     {
         var addr = new Key().PubKey.GetAddress(ScriptPubKeyType.TaprootBIP86, _network).ToString();
-        await _manager.CreateOutboundPaymentAsync(addr, 75_000, interactive: true);
+        var key = Convert.ToHexString(new Key().PubKey.ToBytes()[1..]);
+        await _manager.CreateOutboundPaymentAsync(addr, 75_000, interactive: true, kompaktorPubKey: key);
 
         var pending = await _manager.GetOutboundPendingPayments(includeReserved: false);
         Assert.Single(pending);

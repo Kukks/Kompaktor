@@ -58,7 +58,6 @@ public class CoinJoinRecorder
             Status = "Completed",
             OurInputCount = ourInputOutpoints.Length,
             TotalInputCount = tx.Inputs.Count,
-            OurOutputCount = ourOutputScripts.Length,
             TotalOutputCount = tx.Outputs.Count,
             ParticipantCount = totalParticipants,
             OutputValuesSat = tx.Outputs.Select(o => o.Value.Satoshi).ToArray()
@@ -105,22 +104,27 @@ public class CoinJoinRecorder
 
             if (matchingAddr is null) continue;
 
-            // Create the new UTXO from this coinjoin output
-            var newUtxo = new UtxoEntity
+            // A wallet notification may already have recorded this output.
+            var utxo = await _db.Utxos.SingleOrDefaultAsync(u => u.TxId == txId && u.OutputIndex == i);
+            if (utxo is null)
             {
-                TxId = txId,
-                OutputIndex = i,
-                AddressId = matchingAddr.Id,
-                AmountSat = output.Value.Satoshi,
-                ScriptPubKey = scriptBytes,
-                IsCoinJoinOutput = true
-                // ConfirmedHeight will be set when the tx confirms
-            };
-            _db.Utxos.Add(newUtxo);
+                utxo = new UtxoEntity
+                {
+                    TxId = txId,
+                    OutputIndex = i,
+                    AddressId = matchingAddr.Id,
+                    AmountSat = output.Value.Satoshi,
+                    ScriptPubKey = scriptBytes
+                };
+                _db.Utxos.Add(utxo);
+            }
+            record.OurOutputCount++;
+            utxo.IsCoinJoinOutput = true;
+            matchingAddr.IsUsed = true;
 
             record.Participations.Add(new CoinJoinParticipationEntity
             {
-                Utxo = newUtxo,
+                Utxo = utxo,
                 Role = "Output"
             });
         }
