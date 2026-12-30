@@ -518,11 +518,12 @@
                         <div class="flow-caption">
                             <div class="flow-context">
                                 <button id="flowPrevious" aria-label="Previous coin" hidden><svg class="icon" aria-hidden="true"><use href="#i-right"/></svg></button>
-                                <span id="flowFocus">Reading wallet…</span>
+                                <span id="flowFocus" tabindex="-1">Reading wallet…</span>
                                 <button id="flowNext" aria-label="Next coin" hidden><svg class="icon" aria-hidden="true"><use href="#i-right"/></svg></button>
                             </div>
                             <div id="flowLegend"></div>
                         </div>
+                        <nav id="flowLinks" aria-label="Connected wallet rounds" hidden></nav>
                         <div id="flowTimeline" hidden>
                             <div id="hourBars" aria-hidden="true"></div>
                             <input id="flowHour" type="range" min="0" max="23" value="23" aria-label="Inspect hourly volume">
@@ -1399,13 +1400,13 @@
             return d.innerHTML;
         }
 
-        // Short relative-time formatter for tooltips and log lines.
-        // Accepts an ISO-8601 string or a unix-seconds number (the ASP.NET
-        // serializer emits DateTimeOffset as one or the other depending on
-        // options).
+        function apiDate(value) {
+            return new Date(typeof value === 'number' ? value * 1000 : value);
+        }
+
         function timeSince(when) {
             if (when == null) return 'unknown';
-            const then = typeof when === 'number' ? new Date(when * 1000) : new Date(when);
+            const then = apiDate(when);
             const secs = Math.max(0, Math.floor((Date.now() - then.getTime()) / 1000));
             if (secs < 5) return 'just now';
             if (secs < 60) return `${secs}s ago`;
@@ -1465,7 +1466,7 @@
 
         function formatDate(iso) {
             if (!iso) return '';
-            const d = new Date(typeof iso === 'number' ? iso * 1000 : iso);
+            const d = apiDate(iso);
             return d.toLocaleDateString() + ' ' + d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
         }
 
@@ -2693,7 +2694,7 @@
             ctx.textAlign = 'center';
             const labelStep = Math.max(1, Math.ceil(data.length / Math.max(1, Math.floor(cw / 44))));
             for (let i = 0; i < data.length; i += labelStep) {
-                const d = new Date(data[i].timestamp);
+                const d = apiDate(data[i].timestamp);
                 const label = `${d.getMonth()+1}/${d.getDate()}`;
                 ctx.fillText(label, toX(i), h - 4);
             }
@@ -3112,7 +3113,7 @@
             const { field, dir } = paymentSort;
             filtered.sort((a, b) => {
                 let va = a[field], vb = b[field];
-                if (field === 'createdAt') { va = new Date(va || 0); vb = new Date(vb || 0); }
+                if (field === 'createdAt') { va = apiDate(va || 0); vb = apiDate(vb || 0); }
                 if (typeof va === 'string') { va = va.toLowerCase(); vb = (vb || '').toLowerCase(); }
                 if (va < vb) return dir === 'asc' ? -1 : 1;
                 if (va > vb) return dir === 'asc' ? 1 : -1;
@@ -3130,15 +3131,15 @@
                 const canRetry = p.status === 'Failed';
                 let expiryHtml = '';
                 if (p.expiresAt && (p.status === 'Pending' || p.status === 'Reserved')) {
-                    const expires = new Date(p.expiresAt);
+                    const expires = apiDate(p.expiresAt);
                     const remaining = Math.max(0, Math.round((expires - Date.now()) / 60000));
                     const label = remaining > 0 ? `${remaining}m left` : 'expired';
                     const color = remaining > 0 ? 'var(--text-muted)' : 'var(--red)';
-                    expiryHtml = ` <span style="font-size:10px;color:${color};cursor:pointer;text-decoration:underline dotted" onclick="extendPaymentExpiry('${esc(p.id)}', ${p.expiresAt ? JSON.stringify(p.expiresAt) : 'null'})" title="Click to extend or clear expiry. Currently: ${expires.toLocaleString()}">${label}</span>`;
+                    expiryHtml = ` <span style="font-size:10px;color:${color};cursor:pointer;text-decoration:underline dotted" onclick="extendPaymentExpiry('${esc(p.id)}', ${expires.getTime()})" title="Click to extend or clear expiry. Currently: ${expires.toLocaleString()}">${label}</span>`;
                 }
                 if (p.status === 'Scheduled' && p.scheduledAt) {
-                    const at = new Date(p.scheduledAt);
-                    expiryHtml += ` <span style="font-size:10px;color:var(--yellow);cursor:pointer;text-decoration:underline dotted" onclick="reschedulePayment('${esc(p.id)}', ${JSON.stringify(p.scheduledAt)})" title="Click to reschedule or activate now">runs ${at.toLocaleString()}</span>`;
+                    const at = apiDate(p.scheduledAt);
+                    expiryHtml += ` <span style="font-size:10px;color:var(--yellow);cursor:pointer;text-decoration:underline dotted" onclick="reschedulePayment('${esc(p.id)}', ${at.getTime()})" title="Click to reschedule or activate now">runs ${at.toLocaleString()}</span>`;
                 }
                 const hasProof = p.status === 'Completed' && p.proofJson;
                 let proofHtml = '';
@@ -3507,9 +3508,9 @@
             }
         }
 
-        async function extendPaymentExpiry(paymentId, currentIso) {
+        async function extendPaymentExpiry(paymentId, currentMs) {
             // Prompt for minutes-from-now; empty string means clear expiry.
-            const current = currentIso ? new Date(currentIso) : null;
+            const current = currentMs ? new Date(currentMs) : null;
             const hint = current
                 ? `Currently expires at ${current.toLocaleString()}.\n\nEnter new expiry (minutes from now), or leave blank to clear:`
                 : 'Enter expiry in minutes from now, or leave blank to clear:';
@@ -3526,10 +3527,10 @@
             await patchPaymentTiming(paymentId, 'expiresAt', unix, `Expiry set to ${mins}m from now`);
         }
 
-        async function reschedulePayment(paymentId, currentIso) {
+        async function reschedulePayment(paymentId, currentMs) {
             // Prompt for new run time. Empty = activate immediately.
-            const hint = currentIso
-                ? `Currently scheduled for ${new Date(currentIso).toLocaleString()}.\n\nEnter new time (ISO 8601 local, e.g. 2026-05-01T14:30), or leave blank to run now:`
+            const hint = currentMs
+                ? `Currently scheduled for ${new Date(currentMs).toLocaleString()}.\n\nEnter new time (ISO 8601 local, e.g. 2026-05-01T14:30), or leave blank to run now:`
                 : 'Enter new schedule time (ISO 8601 local), or leave blank to run now:';
             const input = prompt(hint, '');
             if (input === null) return;

@@ -8,3 +8,7 @@ riderModule.iml
 .env
 TestResults/
 *.trx
+/*.db
+/*.db-*
+/Kompaktor.Web/*.db
+/Kompaktor.Web/*.db-*

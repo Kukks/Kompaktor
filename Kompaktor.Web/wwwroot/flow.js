@@ -19,7 +19,7 @@
     };
     const legend = {
         wallet: [['#8bb2ff', '1'], ['#4edfed', '2–9'], ['#7df6ba', '10+']],
-        rounds: [['#ac9bff', 'Inputs'], ['#6df1ec', 'Outputs']],
+        rounds: [['#bda3ff', 'Inputs'], ['#6df1ec', 'Outputs']],
         activity: [['#72d8ff', 'Volume per hour']],
         cut: [['#6cf1ea', 'Interactive'], ['#ffb878', 'Matched']]
     };
@@ -27,9 +27,10 @@
         wallet: ['Coins and anonymity sets',
             'Each coin contributes to the current in proportion to its value. Blue, cyan and mint indicate its raw anonymity set. Gray marks coins awaiting a score.',
             'Use the arrows to inspect each coin. The wallet estimates its raw anonymity set from participation in past CoinJoins, using the input count when participant counts are unavailable. This is not a count of independent people or a guarantee of privacy.'],
-        rounds: ['Mixing',
-            'Inputs arrive in violet. Turquoise shows registered outputs. The center counts the largest group of equal-value outputs in one round. This differs from a coin’s historical anonymity set. The current accelerates as inputs, outputs and signatures arrive.',
-            'You see your active round first, then an active local coordinator round, or the last completed round in this wallet. Volumes cover the whole round.'],
+        rounds: ['Follow a CoinJoin',
+            'Bitcoin inputs enter on the left. New outputs leave on the right. Each dot stands for a coin, grouped into at most 12 streams per side. The current shows the whole transaction without pairing senders and recipients.',
+            'Use the arrows to review up to 50 wallet rounds. A connection means your wallet recorded the same coin as an output in one round and an input in another. The amount is the value of those coins.',
+            'Round numbers are local to this wallet. The largest set counts outputs with the same value. Your active round or a live coordinator round appears first.'],
         activity: ['Activity and throughput',
             'Each bar covers one hour, ending with the past 60 minutes. Slide across the bars to inspect that hour. The height of the current follows hourly output volume.',
             'Volume includes every output in completed CoinJoins this wallet joined. Throughput is the volume in the most recent hour. Other wallet transfers are listed under Transactions.'],
@@ -38,7 +39,7 @@
             'No payments are matched across rounds. This estimate cannot trace individual funds. Consolidation counts the decrease in wallet coins only in rounds with more wallet inputs than outputs.']
     };
     let view = 'wallet', selected, snapshot, active, coordinator, delayed, loading, checking;
-    let hour = 23;
+    let hour = 23, roundNumber;
 
     function motion(scene, button) {
         const update = () => icon(button, scene.paused ? 'play' : 'pause',
@@ -87,28 +88,65 @@
     function mixing(data) {
         const own = active?.running && active.activeRoundPhase && active.activeRoundFlow;
         const local = coordinator?.rounds?.find(r => r.inputCount);
-        const live = own || local?.flow;
-        const previous = !live && data.latest;
-        const label = own ? 'Your round' : local?.flow ? 'Local coordinator' : 'Last wallet round';
+        const current = own || local?.flow;
+        const history = data.history || [];
+        const picked = history.find(r => r.number === roundNumber);
+        const live = !picked && current;
+        const previous = !live && (picked || data.latest);
         const phase = own ? active.activeRoundPhase : local?.status;
         const inputs = live?.inputCount ?? previous?.totalInputCount;
         const outputs = live?.outputCount ?? previous?.totalOutputCount;
         const value = live?.maxAnonSet ?? previous?.maxAnonSet;
         const volume = live?.outputVolumeSats ?? previous?.volumeSats;
-        const lanes = Array.from({length: 12}, (_, j) =>
-            j < 12 * (inputs || 0) / ((inputs || 0) + (outputs || 0) || 1) ? j % 3 : 3 + j % 3);
-        const focus = live ? label + ' · ' + phaseName(phase) : previous ?
-            label + ' · ' + formatDate(previous.createdAt) : 'No round yet';
-        const signatures = own ? own.signatureCount : local?.signatureCount;
+        const focus = live ? (own ? 'Your round' : 'Local coordinator') + ' · ' + phaseName(phase) : previous ?
+            (previous.number ? 'Round ' + number(previous.number) : 'Last wallet round') + ' · ' + formatDate(previous.createdAt) :
+            'No round yet';
+        const signatures = live ? live.signatureCount ?? local?.signatureCount : 0;
+        const n = previous?.number;
+        const links = (data.connections || []).filter(l => l.from === n || l.to === n);
         return {
-            value: value ? number(value) : '—', unit: 'Max set', focus, lanes,
-            readings: [['Inputs', number(inputs)], ['Outputs', number(outputs)],
-                [live ? 'Input volume' : 'Your inputs → outputs', live ? sats(live.inputVolumeSats) :
-                    previous ? number(previous.ourInputCount) + ' → ' + number(previous.ourOutputCount) : '—'],
+            value: n ? '#' + number(n) : live ? '₿' : '—', unit: 'CoinJoin', focus,
+            transaction: previous || live ? { inputs: inputs || 0, outputs: outputs || 0 } : null,
+            links, n, current: !!current, live: !!live,
+            readings: [['Largest set', number(value)], [live ? 'Signatures' : 'Your inputs', number(live ? signatures : previous?.ourInputCount)],
+                [live ? 'Input volume' : 'Your outputs', live ? sats(live.inputVolumeSats) : number(previous?.ourOutputCount)],
                 ['Output volume', sats(volume)]],
             power: .55 * scale((inputs || 0) + (outputs || 0)) + .3 * scale(signatures || 0) + (live ? .15 : 0),
-            key: [phase, inputs, outputs, volume, signatures, previous?.createdAt], empty: !live && !previous
+            key: [n, phase, inputs, outputs, volume, signatures, previous?.createdAt], empty: !live && !previous
         };
+    }
+
+    function showLinks(visual) {
+        const list = get('flowLinks');
+        list.hidden = view !== 'rounds' || !visual.links || visual.live ||
+            (!visual.links.length && !visual.current);
+        if (list.hidden) return;
+        const key = JSON.stringify([visual.n, visual.links, visual.current]);
+        if (key === list.dataset.links) return;
+        list.dataset.links = key;
+        list.replaceChildren();
+        const jump = (n, label, amount) => {
+            const button = document.createElement('button');
+            button.textContent = label;
+            if (amount) {
+                const span = document.createElement('span');
+                span.textContent = amount;
+                button.append(span);
+            }
+            button.onclick = () => {
+                roundNumber = n;
+                render();
+                get('flowFocus').focus({ preventScroll: true });
+            };
+            list.append(button);
+        };
+        for (const l of visual.links) {
+            const incoming = l.to === visual.n;
+            jump(incoming ? l.from : l.to,
+                incoming ? '← From round ' + number(l.from) : 'Into round ' + number(l.to) + ' →',
+                number(l.coins) + (l.coins === 1 ? ' coin' : ' coins') + ' · ' + sats(l.sats));
+        }
+        if (visual.current) jump(undefined, 'Live round');
     }
 
     function activity(data) {
@@ -159,7 +197,13 @@
         set('flowUnit', visual.unit);
         set('flowFocus', visual.focus);
         get('flowValue').classList.toggle('compact', visual.value.length > 3);
-        get('flowPrevious').hidden = get('flowNext').hidden = !ready || view !== 'wallet' || snapshot.coins.length < 2;
+        const previous = get('flowPrevious'), next = get('flowNext');
+        const rounds = view === 'rounds';
+        const count = ready && rounds ? (snapshot.history?.length || 0) + Number(visual.current) : 0;
+        previous.hidden = next.hidden = !ready || (view === 'wallet' ? snapshot.coins.length : count) < 2;
+        previous.setAttribute('aria-label', rounds ? 'Previous round' : 'Previous coin');
+        next.setAttribute('aria-label', rounds ? 'Next round' : 'Next coin');
+        showLinks(visual);
         get('flowTimeline').hidden = !ready || view !== 'activity';
         const separate = get('flowConsolidation');
         separate.hidden = !ready || view !== 'cut';
@@ -181,6 +225,7 @@
     }
 
     function choose(mode) {
+        if (mode === 'rounds') roundNumber = undefined;
         view = mode;
         for (const b of panel.querySelectorAll('[data-view]'))
             b.setAttribute('aria-pressed', b.dataset.view === mode);
@@ -195,6 +240,15 @@
     }
 
     function step(direction) {
+        if (view === 'rounds' && snapshot) {
+            const list = (snapshot.history || []).map(r => r.number);
+            if (scene.data.current) list.unshift(undefined);
+            if (!list.length) return;
+            const i = Math.max(0, list.indexOf(roundNumber));
+            roundNumber = list[(i - direction + list.length) % list.length];
+            render();
+            return;
+        }
         const list = snapshot?.coins;
         if (!list?.length) return;
         const i = list.findIndex(c => c.id === selected);
@@ -212,7 +266,7 @@
             const next = buttons[(buttons.indexOf(e.target) + d + buttons.length) % buttons.length];
             next.focus();
             next.click();
-        } else if (view === 'wallet') step(d);
+        } else if (view === 'wallet' || view === 'rounds') step(d);
     });
     get('flowPrevious').onclick = () => step(-1);
     get('flowNext').onclick = () => step(1);

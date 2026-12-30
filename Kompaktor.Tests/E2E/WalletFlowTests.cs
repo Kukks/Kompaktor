@@ -112,4 +112,63 @@ public class WalletFlowTests
         Assert.DoesNotContain("private", flow.GetRawText());
         Assert.DoesNotContain(a, flow.GetRawText());
     }
+
+    [Fact]
+    public async Task Round_connections_require_the_same_wallet_output_and_a_recorded_spend()
+    {
+        await using var factory = new KompaktorWebFactory();
+        using var client = factory.CreateClient();
+        var empty = await client.GetFromJsonAsync<JsonElement>("/api/dashboard/flow");
+        Assert.Empty(empty.GetProperty("history").EnumerateArray());
+        Assert.Empty(empty.GetProperty("connections").EnumerateArray());
+        (await client.PostAsJsonAsync("/api/wallet/create", new { Passphrase = "pw" })).EnsureSuccessStatusCode();
+
+        var hashes = "abcd".Select(c => new string(c, 64)).ToArray();
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<WalletDbContext>();
+            var address = await db.Addresses.FirstAsync();
+            var rounds = hashes.Select((hash, i) => new CoinJoinRecordEntity
+            {
+                RoundId = hash, Transaction = new TransactionEntity { Id = hash },
+                CreatedAt = DateTimeOffset.UtcNow.AddMinutes(i - 10),
+                Status = i == 3 ? "Failed" : "Completed",
+                TotalInputCount = 6, TotalOutputCount = 6, OutputValuesSat = [15000, 15000, 20000, 30000, 35000, 40000]
+            }).ToArray();
+            void Spend(int from, int index, int to, string? spentBy, bool recorded = true)
+            {
+                var coin = new UtxoEntity
+                {
+                    TxId = hashes[from], OutputIndex = index, Address = address,
+                    AmountSat = rounds[from].OutputValuesSat[index],
+                    IsCoinJoinOutput = true, SpentByTxId = spentBy
+                };
+                rounds[from].Participations.Add(new CoinJoinParticipationEntity { Role = "Output", Utxo = coin });
+                if (recorded)
+                    rounds[to].Participations.Add(new CoinJoinParticipationEntity { Role = "Input", Utxo = coin });
+            }
+            Spend(0, 0, 1, hashes[1]);
+            Spend(0, 1, 1, hashes[1]);
+            Spend(0, 2, 2, hashes[2]);
+            Spend(0, 3, 2, hashes[2], recorded: false);
+            Spend(0, 4, 2, "unrelated");
+            Spend(1, 0, 2, hashes[2]);
+            Spend(1, 1, 3, hashes[3]);
+            db.CoinJoinRecords.AddRange(rounds);
+            await db.SaveChangesAsync();
+        }
+
+        var flow = await client.GetFromJsonAsync<JsonElement>("/api/dashboard/flow");
+        var history = flow.GetProperty("history").EnumerateArray().ToArray();
+        Assert.Equal(new[] { 3, 2, 1 }, history.Select(r => r.GetProperty("number").GetInt32()));
+        Assert.Equal(flow.GetProperty("latest").GetRawText(), history[0].GetRawText());
+        var links = flow.GetProperty("connections").EnumerateArray()
+            .Select(c => (From: c.GetProperty("from").GetInt32(), To: c.GetProperty("to").GetInt32(),
+                Coins: c.GetProperty("coins").GetInt32(), Sats: c.GetProperty("sats").GetInt64())).ToArray();
+        Assert.Equal(3, links.Length);
+        Assert.Contains((1, 2, 2, 30000L), links);
+        Assert.Contains((1, 3, 1, 20000L), links);
+        Assert.Contains((2, 3, 1, 15000L), links);
+        Assert.All(hashes, hash => Assert.DoesNotContain(hash, flow.GetRawText()));
+    }
 }

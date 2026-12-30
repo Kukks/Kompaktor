@@ -38,6 +38,30 @@ internal static class WalletFlow
             OurOutputCount = r.Participations.Any() ? r.Participations.Count(p => p.Role == "Output") : r.OurOutputCount
         });
 
+    private sealed record Connection(int From, int To, int Coins, long Sats);
+
+    private static async Task<Connection[]> ConnectionsAsync(WalletDbContext db, string? walletId,
+        Dictionary<string, int> numbers, CancellationToken ct)
+    {
+        if (walletId is null || numbers.Count < 2) return [];
+        var ids = numbers.Keys.ToList();
+        var links = await (
+            from input in db.CoinJoinParticipations
+            join output in db.CoinJoinParticipations on input.UtxoId equals output.UtxoId
+            where input.Role == "Input" && output.Role == "Output" &&
+                  input.CoinJoinRecord.Status == "Completed" && output.CoinJoinRecord.Status == "Completed" &&
+                  input.Utxo.Address.Account.WalletId == walletId &&
+                  input.Utxo.TxId == output.CoinJoinRecord.TransactionId &&
+                  input.Utxo.SpentByTxId == input.CoinJoinRecord.TransactionId &&
+                  ids.Contains(input.Utxo.TxId) && ids.Contains(input.Utxo.SpentByTxId!) &&
+                  input.Utxo.TxId != input.Utxo.SpentByTxId
+            select new { input.UtxoId, input.Utxo.TxId, input.Utxo.SpentByTxId, input.Utxo.AmountSat })
+            .Distinct().ToListAsync(ct);
+        return links.GroupBy(l => (From: numbers[l.TxId], To: numbers[l.SpentByTxId!]))
+            .Select(g => new Connection(g.Key.From, g.Key.To, g.Count(), g.Sum(c => c.AmountSat)))
+            .OrderBy(link => link.From).ThenBy(link => link.To).ToArray();
+    }
+
     public static async Task<IResult> GetAsync(WalletDbContext db, CancellationToken ct)
     {
         var walletId = await db.Wallets.Select(w => w.Id).FirstOrDefaultAsync(ct);
@@ -57,9 +81,21 @@ internal static class WalletFlow
             .WithWalletCounts()
             .ToListAsync(ct);
         long inboundSats = 0, outboundSats = 0, matchedSats = 0;
-        int completedRounds = 0, matchedRounds = 0, consolidationRounds = 0, consolidatedCoins = 0;
-        object? latest = null;
-        foreach (var round in records.OrderByDescending(r => r.CreatedAt).DistinctBy(r => r.TransactionId))
+        int matchedRounds = 0, consolidationRounds = 0, consolidatedCoins = 0;
+        var ordered = records.OrderByDescending(r => r.CreatedAt).ThenByDescending(r => r.Id)
+            .DistinctBy(r => r.TransactionId).ToArray();
+        var recent = ordered.Take(50).ToArray();
+        var history = recent.Select((r, i) => new
+        {
+            number = ordered.Length - i, r.CreatedAt, r.OurInputCount, r.OurOutputCount,
+            r.TotalInputCount, r.TotalOutputCount, volumeSats = r.OutputValuesSat.Sum(),
+            maxAnonSet = r.OutputValuesSat.GroupBy(v => v).Select(g => g.Count()).DefaultIfEmpty().Max()
+        }).ToArray();
+        var numbers = recent.Select((r, i) => (r.TransactionId, history[i].number))
+            .ToDictionary(r => r.TransactionId!, r => r.number);
+        var connections = await ConnectionsAsync(db, walletId, numbers, ct);
+
+        foreach (var round in ordered)
         {
             var transfers = byTransaction[round.TransactionId!];
             var received = transfers.Where(p => p.Direction == "Inbound").Sum(p => p.AmountSat);
@@ -76,21 +112,13 @@ internal static class WalletFlow
                 consolidationRounds++;
                 consolidatedCoins += round.OurInputCount - round.OurOutputCount;
             }
-            completedRounds++;
-            var volumeSats = round.OutputValuesSat.Sum();
             var age = (now - round.CreatedAt).TotalHours;
             if (age is >= 0 and < 24)
             {
                 var hour = hours[23 - (int)age];
                 hour.Rounds++;
-                hour.VolumeSats += volumeSats;
+                hour.VolumeSats += round.OutputValuesSat.Sum();
             }
-            latest ??= new
-            {
-                round.CreatedAt, round.OurInputCount, round.OurOutputCount,
-                round.TotalInputCount, round.TotalOutputCount, volumeSats,
-                maxAnonSet = round.OutputValuesSat.GroupBy(v => v).Select(g => g.Count()).DefaultIfEmpty().Max()
-            };
         }
 
         var coins = new List<CoinReading>();
@@ -110,7 +138,8 @@ internal static class WalletFlow
         return Results.Ok(new
         {
             coins = coins.OrderByDescending(c => c.AmountSat).ThenBy(c => c.Id),
-            hours, latest, completedRounds, matchedRounds, matchedSats,
+            hours, latest = history.FirstOrDefault(), history, connections,
+            completedRounds = ordered.Length, matchedRounds, matchedSats,
             inboundSats, outboundSats, consolidationRounds, consolidatedCoins
         });
     }

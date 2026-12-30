@@ -267,6 +267,13 @@ section, .fold, .plan-utxo-list { overflow-x: auto; }
 #flowReadings dd { margin-top: 3px; letter-spacing: -.025em; font-weight: 560; font-size: clamp(16px, 1.55vw, 22px); }
 #flowPanel[data-mode="cut"] #flowReadings div:nth-child(3) dd { color: #ffc686; }
 #flowConsolidation { padding: 12px var(--pad); border-top: 1px solid var(--flow-line); color: #bdcfe4; font-size: 14px; }
+#flowLinks { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 var(--pad) 14px; }
+#flowLinks button { flex: 1 1 195px; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    flex-wrap: wrap; background: #101c2c; color: #a7eddf; border: 1px solid #273c50; font-size: 13px;
+    padding: 11px 14px; border-radius: 12px; }
+#flowLinks button span { color: #e1ecff; font-variant-numeric: tabular-nums; }
+#flowPanel[data-mode="rounds"] .flow-caption { flex-wrap: wrap; }
+#flowPanel[data-mode="rounds"] .flow-gauge span { color: #a8c9dd; }
 #flowTimeline { position: relative; margin: 0 var(--pad) 14px; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 5px; }
 #hourBars { flex-basis: 100%; display: flex; align-items: flex-end; gap: 4px; height: 38px; }
 #hourBars i { flex: 1; border-radius: 2px; background: #406183; }
@@ -590,6 +597,9 @@ th { font-size: 13px; font-weight: 600; letter-spacing: normal; text-transform: 
     .flow-buttons { position: absolute; top: 50px; right: 10px; gap: 1px; margin: 0; }
     .flow-buttons button { width: 33px; height: 33px; color: #d3e2f5; background: #080d16ad; }
     .flow-viewport { margin-top: 16px; }
+    #flowPanel[data-mode="rounds"] .flow-viewport { margin-top: 38px; }
+    #flowLinks { padding-inline: 13px; }
+    #flowLinks button { font-size: 12px; padding: 10px 12px; }
     .flow-caption { align-items: flex-start; flex-direction: column; gap: 6px; }
     .flow-context { width: 100%; justify-content: space-between; }
     #flowPrevious { margin-left: 0; }

@@ -256,6 +256,14 @@
             const a = Math.cos(rotation), b = Math.sin(rotation);
             this.px = w * .5 + (a * x - b * dy) * h * scale;
             this.py = h * .5 + (b * x + a * dy) * h * scale;
+            if (this.ports) {
+                const end = clamp((r - .16) / .84, 0, 1);
+                const weight = end * end * (3 - 2 * end);
+                const count = this.ports[s < .5 ? 0 : 1];
+                const index = Math.floor((this.strand + .5) * count / 12);
+                this.px = lerp(this.px, w * (.065 + .87 * s), weight);
+                this.py = lerp(this.py, this.portY(index, count) + (y - .5) * h * .031, weight);
+            }
             this.depth = .5 + .5 * Math.sin(twist + lane);
         }
 
@@ -280,6 +288,17 @@
             const share = this.mode === 'cut' ? this.data.share : 0;
             if (this.mode === 'activity') this.profile = this.data.profile;
             const rows = 12;
+            const tx = this.data?.transaction;
+            this.ports = tx && [Math.min(12, tx.inputs), Math.min(12, tx.outputs)];
+            let ribbon;
+            if (this.ports) {
+                ribbon = g.createLinearGradient(0, 0, w, 0);
+                ribbon.addColorStop(0, tx.inputs ? '#ba9bff' : '#ba9bff00');
+                ribbon.addColorStop(.31, tx.inputs ? '#9880ff' : '#9880ff00');
+                ribbon.addColorStop(.50, '#5eb9ff');
+                ribbon.addColorStop(.69, tx.outputs ? '#59eee0' : '#59eee000');
+                ribbon.addColorStop(1, tx.outputs ? '#86ffde' : '#86ffde00');
+            }
             g.lineWidth = .7;
             if (share > 0) {
                 g.strokeStyle = color[5];
@@ -293,7 +312,8 @@
             }
             for (let j = 0; j < rows; j++) {
                 const lane = 2 * j / (rows - 1) - 1;
-                g.strokeStyle = color[channels?.[j] ?? j >> 1];
+                this.strand = j;
+                g.strokeStyle = ribbon || color[channels?.[j] ?? j >> 1];
                 for (let k = -2; k <= 2; k++) {
                     g.beginPath();
                     g.globalAlpha = (k ? .14 : .36) * density * decay;
@@ -310,7 +330,8 @@
             for (let j = 0; j < rows; j++) {
                 const lane = (j / (rows - 1) - .5) * 2;
                 const ink = channels?.[j] ?? Math.floor(j / 2);
-                const shade = color[ink];
+                this.strand = j;
+                const shade = ribbon || color[ink];
                 g.fillStyle = shade;
                 const base = decay * clamp((.24 + .18 * (j % 3) + this.power * .095) * bright * density, .12, .92);
                 let passing = false;
@@ -367,6 +388,46 @@
             ctx.globalCompositeOperation = 'source-over';
             this.orbit(ctx, t);
             this.drawCore(ctx);
+            if (tx) this.drawPorts(ctx, tx);
+        }
+
+        portY(index, count) {
+            return this.h * (count < 2 ? .5 : .22 + .59 * index / (count - 1));
+        }
+
+        drawPorts(ctx, tx) {
+            ctx.save();
+            ctx.font = '600 ' + (this.w < 480 ? 12 : 14) + 'px system-ui, sans-serif';
+            ctx.lineWidth = 1.4;
+            this.ports.forEach((count, side) => {
+                const x = this.w * (side ? .935 : .065);
+                const n = side ? tx.outputs : tx.inputs;
+                const ink = side ? '#83fce2' : '#cbb4ff';
+                ctx.fillStyle = ink;
+                ctx.textAlign = side ? 'right' : 'left';
+                ctx.fillText(n.toLocaleString() + (side ? ' output' : ' input') + (n === 1 ? '' : 's'), x, this.h * .116);
+                const size = clamp(this.h * .21 / Math.max(1, count), 2.8, 5);
+                for (let i = 0; i < count; i++) {
+                    const y = this.portY(i, count);
+                    ctx.strokeStyle = ink;
+                    ctx.fillStyle = '#090e18';
+                    ctx.beginPath();
+                    ctx.arc(x, y, size + 2, 0, tau);
+                    ctx.fill();
+                    ctx.stroke();
+                    ctx.fillStyle = ink;
+                    ctx.beginPath();
+                    ctx.arc(x, y, size * .5, 0, tau);
+                    ctx.fill();
+                    const dx = x + (side ? -1 : 1) * (size + 10);
+                    ctx.beginPath();
+                    ctx.moveTo(dx - 2.5, y - 3);
+                    ctx.lineTo(dx + 1, y);
+                    ctx.lineTo(dx - 2.5, y + 3);
+                    ctx.stroke();
+                }
+            });
+            ctx.restore();
         }
 
         orbit(ctx, t) {

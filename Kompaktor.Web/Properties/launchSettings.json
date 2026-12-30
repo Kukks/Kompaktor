@@ -1,0 +1,12 @@
+{
+  "profiles": {
+    "Kompaktor.Web": {
+      "commandName": "Project"
+    },
+    "LocalDemo": {
+      "commandName": "Project",
+      "applicationUrl": "http://127.0.0.1:58794",
+      "commandLineArgs": "--Bitcoin:Network regtest --Bitcoin:RpcUri http://127.0.0.1:53782 --Wallet:Path ./demo-wallet.db --Kompaktor:MinInputCount 2 --Kompaktor:InputRegistrationSoftTimeout 00:00:08"
+    }
+  }
+}
