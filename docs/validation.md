@@ -15,29 +15,39 @@ Kompaktor is experimental. This review covers integration, data handling, serial
 
 When upgrading, check the status of any outstanding payment before arranging a replacement. Retire interactive request links and QR codes from older builds. See [payment compatibility](../README.md#queueing-payments).
 
-## One recorded round
+## Three connected transactions
 
-The [interactive replay](https://kukks.github.io/Kompaktor/#round) uses three disposable wallets connected to one local coordinator. Each contributed two confirmed coins totaling 2,000,000 sats. The test read the broadcast transaction back from Bitcoin Core and checked the payment records across all three wallets.
+The [round explorer](https://kukks.github.io/Kompaktor/#round) replays three confirmed Bitcoin transactions from four disposable wallets and one local coordinator. Three wallets participated in each CoinJoin. We read the signed transactions and their previous outputs from Bitcoin Core to check the totals.
 
-| Transaction accounting | Sats |
-| --- | ---: |
-| Six inputs | 6,000,000 |
-| First wallet output | 1,874,660 |
-| Middle wallet output | 2,023,598 |
-| Third wallet output | 2,069,574 |
-| Standard payment output | 31,000 |
-| Total of four outputs | 5,998,832 |
-| Mining fee | 1,168 |
+| Round | Inputs | Input sats | Outputs | Output sats | Mining fee in sats |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 3 | 4,850,000 | 3 | 4,849,350 | 650 |
+| 2 | 4 | 6,049,574 | 4 | 6,048,682 | 892 |
+| 3 | 6 | 6,912,884 | 3 | 6,911,908 | 976 |
 
-The middle wallet received 125,000 sats and sent 70,000 sats interactively. Both payments completed in this transaction. Taking the smaller total gives an estimated **70,000 sats of cut-through**. They settle within the wallet outputs, so adding them again to the output volume would double count value. The separate standard payment does not enter this estimate.
+Five outputs became later inputs. For each connection we matched the previous transaction ID and zero-based output index in the spending input. The public [replay data](../site/index.html) omits addresses, transaction IDs and wallet identifiers. The animated paths inside a transaction do not establish which participant received an output.
 
-The same wallet went from two coins to one, so **one coin was consolidated**. Its displayed raw anonymity score of six is a wallet heuristic. There were three participating wallets. The animated paths are illustrative. See [the aggregation logic](../Kompaktor.Web/WalletFlow.cs) and [fixture](../Kompaktor.Tests/E2E/WalletFlowTests.cs).
+| Source output | Spending input | Sats |
+| --- | --- | ---: |
+| Round 1, #0 | Round 2, #0 | 2,099,776 |
+| Round 1, #2 | Round 2, #2 | 1,199,798 |
+| Round 1, #1 | Round 3, #2 | 1,549,776 |
+| Round 2, #0 | Round 3, #0 | 2,023,396 |
+| Round 2, #1 | Round 3, #1 | 2,019,712 |
+
+The [wallet](../Kompaktor.Web/WalletFlow.cs) shows a narrower view. It links only its own recorded outputs to the same UTXO in a later completed round, checking the recorded spending transaction. The wallet in the screenshots shows just the 1,199,798 and 2,023,396 sat links. No transaction hashes or addresses are included in the flow response. The [tests](../Kompaktor.Tests/E2E/WalletFlowTests.cs) include equal-value outputs, a skipped round, unrelated spends and failed rounds.
+
+In round 2 the pictured wallet received 125,000 sats and sent 70,000 sats interactively. The smaller total gives an estimated **70,000 sats of cut-through**. Both payments settled within the wallet outputs. Adding them again would double count value. A separate standard payment of 31,000 sats accounts for the fourth output.
+
+The wallet consolidated two inputs into one output in each of rounds 2 and 3. That is a reduction of two coins across the entire replay. Its final coin was worth 2,373,078 sats. Its raw anonymity score of six is a wallet heuristic. There were three participating wallets in the final round.
 
 ## Recorded local results
 
-The final Release run used the .NET 10.0.405 SDK and Bitcoin Core 27.1 in regtest mode. All 848 Kompaktor tests passed. The previous 847 cases remained in the run and the new case covered custom Electrum parameters. The separate unit-test job passed 828 cases, all included in the full total.
+The [first Linux CI run](https://github.com/Kukks/Kompaktor/actions/runs/52739047644) passed all 848 tests, including the 828 cases in the unit-test job. The Windows Release run passed the same 848 tests and the new round-connection test (849 total, zero skipped) with .NET SDK 10.0.405 and Bitcoin Core 27.1 in regtest mode.
 
-A Windows build of the web dashboard was also exercised with a disposable wallet. A 2,275,000-sat deposit funded a 245,500-sat standard transfer. The 286-sat fee matched the preview. The wallet had 2,029,214 sats in change, then 2,028,874 sats after a two-input consolidation. The balance persisted across restart. This is separate from the three-wallet replay above.
+An upgrade check created two pending payments and one scheduled payment with the previous build at `5f4c129`. All 18 stored fields per payment matched after opening a copy of the database, rejecting an incomplete interactive request and batch, queueing a new standard payment, and restarting. The time shown in the schedule and reschedule prompt matched the Unix timestamp returned by the API.
+
+A Windows build of the web dashboard was also exercised with a disposable wallet. A 2,275,000-sat deposit funded a 245,500-sat standard transfer. The 286-sat fee matched the preview. The wallet had 2,029,214 sats in change, then 2,028,874 sats after a two-input consolidation. The balance persisted across restart. This was a separate run from the four-wallet replay.
 
 ## Reproduce the checks
 
@@ -55,6 +65,8 @@ Run the published executable under `Kompaktor.AotTest/bin/Release/net10.0/<rid>/
 ```sh
 dotnet test lib/NBullet/NBullet.Tests/NBullet.Tests.csproj --configuration Release
 ```
+
+To verify the published replay totals and all five spending links with Node.js, run `node --test Kompaktor.Tests/SiteFlow.test.mjs` from the repository root.
 
 The NBullet pin is [`e779b42`](https://github.com/Kukks/NBullet/commit/e779b42d266719965a28d78c050e4b891079b5f3). Its .NET 8 suite retained all 75 baseline test cases and added 84 for P-521 and four for compatibility. All 163 passed locally and [on Linux](https://github.com/Kukks/NBullet/actions/runs/52727815706). That CI run used a follow-up commit with only workflow and README changes.
 

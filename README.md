@@ -198,12 +198,12 @@ Server-sent events update the dashboard. If the event stream drops, polling keep
 
 #### Reading the flow
 
-The animation uses the wallet’s own records and current round status. Drag to stir it, pause it or expand it. Motion follows the device’s reduced-motion preference. The readings keep updating while the animation is paused.
+The animation uses the wallet’s own records and current round status. A connection requires the same wallet coin to appear as a recorded output and later as an input to its spending transaction. Equal amounts alone never create a link. Round numbers are local to the wallet. Drag to stir it, pause it or expand it. Motion follows the device’s reduced-motion preference. The readings keep updating while the animation is paused.
 
 | View | What it measures |
 |---|---|
 | Coins | Each coin’s value contributes to the current. Color indicates the estimated raw anonymity set. Use the arrows to inspect a coin. A score does not establish how many independent people participated. |
-| Mixing | Inputs, outputs, signatures and volume for your active round, an active local round or your last completed round. The center shows the largest group of equal-value outputs. |
+| Mixing | Violet streams represent Bitcoin inputs and mint streams represent outputs, grouped into at most 12 streams per side. Inspect a live transaction or step through the 50 most recent wallet rounds. Select a connected amount to go to the round that created or spent those coins. |
 | Activity | All outputs of completed rounds you participated in, grouped into 24 rolling hourly intervals. Throughput covers the last 60 minutes. |
 | Cut-through | For each completed transaction, take the smaller of this wallet’s incoming and outgoing interactive payment totals. Add those amounts across rounds. This estimates value passed through without tracing individual sats. |
 | Consolidation | Count the reduction in wallet-owned coins in each round with fewer outputs than inputs. Multiple registrations combined into one output count as one coin. |
@@ -412,12 +412,12 @@ await client.PhasesTask;
 ### 1. Clone and Build
 
 ```bash
-git clone --branch feat/nbullet-p521-ui --recurse-submodules https://github.com/Kukks/Kompaktor.git
+git clone --recurse-submodules https://github.com/Kukks/Kompaktor.git
 cd Kompaktor
 dotnet build Kompaktor.sln
 ```
 
-For an existing checkout of this branch, run `git submodule update --init --recursive` before building. Use the recorded commits. Adding `--remote` follows the upstream branches and can select a different NBullet version.
+For an existing checkout, run `git submodule update --init --recursive` before building. Use the recorded commits. Adding `--remote` follows the upstream branches and can select a different NBullet version.
 
 ### 2. Start Regtest Bitcoin Node
 
@@ -511,7 +511,13 @@ The server starts on the default ASP.NET Core port and creates an initial round 
 
 ### 5. Run the dashboard locally
 
-From the repository root, with the regtest node running, start the web host on loopback.
+With the regtest node running, start the demo from the repository root. This profile runs the dashboard and a coordinator on loopback and uses `Kompaktor.Web/demo-wallet.db`.
+
+```bash
+dotnet run --project Kompaktor.Web --launch-profile LocalDemo
+```
+
+For explicit ports and a different database, the equivalent command is below. If you have been using `regtest.db`, keep its path to reopen that wallet.
 
 ```bash
 dotnet run --project Kompaktor.Web --no-launch-profile -- --urls http://127.0.0.1:58794 --Bitcoin:Network regtest --Wallet:Path ./regtest.db --Kompaktor:MinInputCount 2 --Kompaktor:InputRegistrationSoftTimeout 00:00:08
@@ -524,6 +530,19 @@ Open [the local dashboard](http://127.0.0.1:58794) and check the **RegTest** net
 3. For an ordinary payment, select **Send**, enter a regtest destination or paste a payment link, then review the amount and fee before signing.
 4. For a local round, provide at least two eligible confirmed coins and select **Set up auto-mix**. Follow the round in **CoinJoins** and stop auto-mix when finished. Two coins from one wallet exercise the round without demonstrating privacy between independent users.
 5. For interactive regtest payments, run separate wallets with distinct database paths and loopback ports. Use the same coordinator URL and the **Payments** profile on each wallet. See [Queueing payments](#queueing-payments).
+
+#### Fund a new demo wallet
+
+Check the chain and the unnamed mining wallet in [step 2](#2-start-regtest-bitcoin-node) first. On that local node, mine enough blocks for the first reward to mature. Replace `ADDRESS_A` and `ADDRESS_B` with two fresh addresses from **Receive** before running the send commands. These amounts are in BTC.
+
+```bash
+docker compose -f Kompaktor.Tests/docker-compose.yml exec bitcoind bitcoin-cli -datadir=/data -regtest -rpcport=43782 -rpcwallet= -generate 101
+docker compose -f Kompaktor.Tests/docker-compose.yml exec bitcoind bitcoin-cli -datadir=/data -regtest -rpcport=43782 -rpcwallet= sendtoaddress ADDRESS_A 0.0125
+docker compose -f Kompaktor.Tests/docker-compose.yml exec bitcoind bitcoin-cli -datadir=/data -regtest -rpcport=43782 -rpcwallet= sendtoaddress ADDRESS_B 0.01025
+docker compose -f Kompaktor.Tests/docker-compose.yml exec bitcoind bitcoin-cli -datadir=/data -regtest -rpcport=43782 -rpcwallet= -generate 1
+```
+
+Choose **Settings → Resync Now**. A new wallet should show two confirmed coins totaling 2,275,000 sats before you spend or mix them.
 
 ### Wallet sync
 
@@ -582,4 +601,4 @@ GitHub Actions runs on pushes to `master`, `main` and `feat/**` and pull request
 
 ## Project site
 
-The [interactive replay](https://kukks.github.io/Kompaktor/) shows a recorded three-wallet regtest round. The static files in [site](site/) run locally by opening [index.html](site/index.html). The website has no wallet connection. See the [validation notes](docs/validation.md) for what the figures measure.
+The [round explorer](https://kukks.github.io/Kompaktor/) follows five Bitcoin outputs across three CoinJoins recorded with four disposable wallets. The static files in [site](site/) run locally by opening [index.html](site/index.html). The website has no wallet connection. See the [validation notes](docs/validation.md) for the transaction totals and how to interpret the connections.

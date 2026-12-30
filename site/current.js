@@ -17,6 +17,134 @@
     let paused = reduce.matches, visible = true, frameId = 0, last = 0;
     let pointer, stirring = false;
 
+    const byId = id => document.getElementById(id);
+    const rounds = JSON.parse(byId('round-data').textContent);
+    const links = rounds.flatMap(r => r.inputs.flatMap((coin, vin) =>
+        coin.from ? [{ ...coin, vin, to: r.id }] : []));
+    const format = value => value.toLocaleString('en-US');
+    const flow = document.querySelector('.tx-sides');
+    const picker = document.querySelector('.tx-picker');
+    const buttons = [...picker.querySelectorAll('button')];
+    const ports = [byId('inputs'), byId('outputs')];
+    let round = rounds[1];
+    let traced, chosen;
+
+    function coinLabel(coin, input, index) {
+        const value = input ? coin.value : coin;
+        const link = links.find(l => input ? l.to === round.id && l.vin === index :
+            l.from === round.id && l.vout === index);
+        const label = document.createElement(link ? 'button' : 'span');
+        const side = input ? 'Input' : 'Output';
+        const title = document.createElement('b');
+        title.textContent = format(value);
+        label.className = 'port';
+        label.style.top = (19 + index * 64 / (portsCount(input) - 1)) + '%';
+        const hint = document.createElement('small');
+        if (link) {
+            const id = input ? link.from : link.to;
+            hint.textContent = input ? '← Round ' + id : 'Round ' + id + ' →';
+            label.title = 'Follow ' + format(value) + ' sats ' + (input ? 'from' : 'to') + ' round ' + id;
+            label.classList.toggle('traced', link === traced);
+            label.addEventListener('click', () => {
+                selectRound(id, link);
+                ports[input ? 1 : 0].children[input ? link.vout : link.vin].focus({ preventScroll: true });
+            });
+        } else {
+            hint.textContent = input ? 'New input' : round.id === 2 && index === 3 ? 'Payment' : 'Unspent';
+        }
+        const unit = document.createElement('span');
+        unit.className = 'sr';
+        unit.textContent = ' sats, ' + side + ' ' + index;
+        label.append(title, ' ', hint, unit);
+        return label;
+    }
+
+    function portsCount(input) {
+        return (input ? round.inputs : round.outputs).length;
+    }
+
+    function selectRound(id, link) {
+        round = rounds[id - 1];
+        traced = link;
+        ports.forEach((list, side) => list.replaceChildren(...(side ? round.outputs : round.inputs)
+            .map((coin, i) => coinLabel(coin, !side, i))));
+        buttons.forEach((button, i) => button.setAttribute('aria-pressed', String(i === id - 1)));
+        byId('fee').textContent = format(round.fee) + ' sats fee';
+        byId('tx-status').textContent = 'CoinJoin ' + id + ', ' + round.inputs.length + ' inputs, ' +
+            round.outputs.length + ' outputs, ' + round.fee + ' sats fee.' +
+            (link ? ' Following ' + format(link.value) + ' sats.' : '');
+        if (link) highlight(link);
+        if (width) {
+            eddies.length = 0;
+            seedFlow();
+            render(0);
+        }
+    }
+
+    const map = document.querySelector('.map');
+    const routes = new Map();
+    function highlight(link) {
+        chosen = link;
+        for (const [other, { button, line }] of routes) {
+            button.setAttribute('aria-pressed', String(other === link));
+            line.classList.toggle('selected', other === link);
+        }
+        byId('edge-value').textContent = format(link.value) + ' sats';
+        byId('edge-path').textContent = 'Round ' + link.from + ', output #' + link.vout +
+            ' → Round ' + link.to + ', input #' + link.vin;
+        byId('trace').textContent = 'See round ' + link.to + ' ↑';
+    }
+
+    function explore(id, link) {
+        selectRound(id, link);
+        const target = byId('transaction');
+        target.scrollIntoView({ block: 'center' });
+        (link ? ports[0].children[link.vin] : buttons[id - 1]).focus({ preventScroll: true });
+    }
+
+    function buildMap() {
+        const x = id => 110 + (id - 1) * 390;
+        const svg = map.querySelector('svg');
+        for (const r of rounds) {
+            const node = document.createElement('button');
+            node.className = 'join';
+            node.style.left = x(r.id) / 10 + '%';
+            node.title = 'View round ' + r.id + ', ' + r.inputs.length + ' inputs, ' + r.outputs.length + ' outputs';
+            const title = document.createElement('b');
+            title.textContent = '0' + r.id;
+            const size = document.createElement('span');
+            size.textContent = r.inputs.length + ' in · ' + r.outputs.length + ' out';
+            node.append('Round ', title, ' ', size);
+            node.addEventListener('click', () => explore(r.id));
+            map.querySelector('.joins').append(node);
+        }
+        const used = new Set();
+        for (const link of links) {
+            const start = x(link.from), end = x(link.to);
+            const mid = link.to - link.from > 1 ? 264 : used.has(start) ? 183 : 49;
+            used.add(start);
+            const level = (4 * mid - 123) / 3;
+            const path = document.createElementNS(svg.namespaceURI, 'path');
+            path.setAttribute('d', 'M' + start + ' 123 C' + start + ' ' + level + ' ' + end + ' ' + level + ' ' + end + ' 123');
+            const line = document.createElementNS(svg.namespaceURI, 'g');
+            line.append(path, path.cloneNode(), path.cloneNode());
+            svg.append(line);
+            const button = document.createElement('button');
+            button.className = 'transfer';
+            button.style.left = (start + end) / 20 + '%';
+            button.style.top = mid / 3 + '%';
+            button.textContent = format(link.value);
+            button.setAttribute('aria-label', format(link.value) + ' sats, round ' + link.from + ' output ' + link.vout +
+                ' to round ' + link.to + ' input ' + link.vin);
+            map.querySelector('.transfers').append(button);
+            routes.set(link, {button, line});
+            button.onclick = line.onclick = () => highlight(link);
+        }
+        highlight(links.find(l => l.from === 2 && l.vout === 0));
+        byId('trace').onclick = () => explore(chosen.to, chosen);
+        document.querySelector('.chain').hidden = false;
+    }
+
     function random() {
         seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
         return seed / 4294967296;
@@ -45,8 +173,17 @@
                 i < 4 ? '#4c7dee5a' : i % 4 === 1 ? '#a2ffeb7a' : i % 2 ? '#0bb3ad62' : '#21d6ae6e';
             lane(0, i, hue, 676 * density, i % 3 ? .045 : .108, i % 5 ? .81 : 1.32);
         }
-        for (let i = 0; i < 6; i++) lane(-1, i, i === 4 ? '#fa935966' : '#45dcca5c', 532 * density, .032, .9);
-        for (let i = 0; i < 4; i++) lane(1, i, i === 1 ? '#ffaf6278' : '#55f7db77', 780 * density, .04, 1);
+        for (const kind of [-1, 1]) {
+            const values = kind === -1 ? round.inputs.map(c => c.value) : round.outputs;
+            const max = Math.max(...values);
+            values.forEach((v, i) => {
+                const marked = traced && (kind < 0 ? traced.to === round.id && traced.vin === i :
+                    traced.from === round.id && traced.vout === i);
+                const weight = Math.sqrt(v / max);
+                const ink = marked ? '#ffb060d9' : kind < 0 ? '#87c9ffa3' : '#64f9c996';
+                lane(kind, i, ink, (190 + 510 * weight) * density, .009 + weight * .023, .63 + weight * .52);
+            });
+        }
     }
 
     function resize() {
@@ -58,10 +195,9 @@
         canvas.height = Math.round(height * scale);
         glow.width = Math.ceil(width / 7);
         glow.height = Math.ceil(height / 7);
-        const narrow = innerWidth <= 720;
-        cx = width * (narrow ? .5 : .536);
-        cy = height * (narrow ? .51 : .5);
-        radius = Math.min(width * (narrow ? .303 : .27), height * .37);
+        cx = width / 2;
+        cy = height / 2;
+        radius = Math.min(width * .244, height * .345);
         seedFlow();
         render(0);
     }
@@ -84,15 +220,15 @@
             return;
         }
 
-        const f = i / (kind < 0 ? 5 : 3);
+        const f = i / (portsCount(kind < 0) - 1);
         const bend = .11 * sin(time * .31 + i);
-        const end = kind < 0 ? 4.05 + f * .87 : 5.23 + .95 * f;
+        const end = kind < 0 ? 4.45 - f * 1.57 : 5.95 + 1.37 * f;
         orbit(path, 0, end, i + 5);
         orbit(path, 2, end + .02, i + 5);
         const ax = path[0], ay = path[1];
         const bx = ax + kind * (path[2] - ax) * 29, by = ay + kind * (path[3] - ay) * 29;
-        const dx = kind * 2.44, dy = kind * (-1.03 + 1.57 * f + bend);
-        const ex = kind * 1.12, ey = kind * (-1.05 + 1.61 * f + bend);
+        const dx = kind * width * .334 / radius, dy = height * (-.31 + .64 * f) / radius;
+        const ex = dx * .75, ey = dy + bend;
         for (let n = 0; n <= samples; n++) {
             const u = n / samples, v = 1 - u;
             const s = 2 * (kind === 1 ? n : samples - n);
@@ -142,8 +278,9 @@
         for (let i = 0; i <= samples; i++) {
             const p = wake[i];
             distort(p, path[i * 2], path[i * 2 + 1], dt);
-            path[i * 2] += p.x;
-            path[i * 2 + 1] += p.y;
+            const near = Math.min(1, Math.min(i, samples - i) / 18);
+            path[i * 2] += p.x * near;
+            path[i * 2 + 1] += p.y * near;
         }
     }
 
@@ -249,6 +386,7 @@
         motion.querySelector('use').setAttribute('href', paused ? '#play' : '#pause');
         stirButton.hidden = paused;
         canvas.classList.toggle('still', paused);
+        map.classList.toggle('still', paused);
     }
 
     canvas.addEventListener('pointerdown', event => {
@@ -274,6 +412,10 @@
         paused = reduce.matches;
         schedule();
     });
+    buildMap();
+    flow.hidden = picker.hidden = false;
+    selectRound(2, chosen);
+    buttons.forEach((button, i) => button.addEventListener('click', () => selectRound(i + 1)));
     new ResizeObserver(resize).observe(canvas);
     new IntersectionObserver(([entry]) => {
         visible = entry.isIntersecting;

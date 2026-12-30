@@ -4,22 +4,29 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="theme-color" content="#070e11">
-    <meta name="description" content="Explore a real Bitcoin regtest CoinJoin with three wallets, two interactive payments and one transaction. Run Kompaktor locally with .NET and Docker.">
+    <meta name="description" content="Follow Bitcoin outputs through three connected CoinJoins. Explore transaction fees, interactive payments and coin consolidation in Kompaktor.">
     <link rel="canonical" href="https://kukks.github.io/Kompaktor/">
     <meta property="og:type" content="website">
     <meta property="og:title" content="Kompaktor · CoinJoin, in motion.">
-    <meta property="og:description" content="Follow three Bitcoin wallets through one recorded CoinJoin, then run a regtest wallet and coordinator locally.">
+    <meta property="og:description" content="Trace five Bitcoin outputs across three recorded CoinJoins and explore the Kompaktor wallet.">
     <meta property="og:url" content="https://kukks.github.io/Kompaktor/">
     <meta property="og:image" content="https://kukks.github.io/Kompaktor/preview.png">
     <meta property="og:image:width" content="1200">
     <meta property="og:image:height" content="630">
-    <meta property="og:image:alt" content="Kompaktor, a Bitcoin wallet and coordinator, with six bright currents flowing into a vortex.">
+    <meta property="og:image:alt" content="Kompaktor, a Bitcoin wallet and coordinator, with four inputs and four outputs around one Bitcoin transaction.">
     <meta name="twitter:card" content="summary_large_image">
     <title>Kompaktor · Bitcoin CoinJoin wallet and coordinator</title>
     <link rel="icon" href="./mark.svg" type="image/svg+xml">
     <link rel="stylesheet" href="./site.css">
     <script defer src="./site.js"></script>
     <script defer src="./current.js"></script>
+    <script type="application/json" id="round-data">
+        [
+            {"id":1,"inputs":[{"value":2100000},{"value":1550000},{"value":1200000}],"outputs":[2099776,1549776,1199798],"fee":650},
+            {"id":2,"inputs":[{"value":2099776,"from":1,"vout":0},{"value":1950000},{"value":1199798,"from":1,"vout":2},{"value":800000}],"outputs":[2023396,2019712,1974574,31000],"fee":892},
+            {"id":3,"inputs":[{"value":2023396,"from":2,"vout":0},{"value":2019712,"from":2,"vout":1},{"value":1549776,"from":1,"vout":1},{"value":750000},{"value":350000},{"value":220000}],"outputs":[2373078,2299458,2239372],"fee":976}
+        ]
+    </script>
 </head>
 <body id="top">
     <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -42,7 +49,7 @@
             <a href="#protocol">Protocol</a>
             <a href="#setup">Run locally</a>
         </nav>
-        <a class="github" href="https://github.com/Kukks/Kompaktor/tree/feat/nbullet-p521-ui">GitHub <svg class="icon" aria-hidden="true"><use href="#out"/></svg></a>
+        <a class="github" href="https://github.com/Kukks/Kompaktor/tree/master">GitHub <svg class="icon" aria-hidden="true"><use href="#out"/></svg></a>
         <button id="nav-toggle" class="circle" aria-controls="links" aria-expanded="false" aria-label="Menu" hidden><svg class="icon" aria-hidden="true"><use href="#menu"/></svg></button>
     </header>
     <main id="content">
@@ -51,18 +58,36 @@
                 <div class="intro">
                     <p class="overline"><span class="wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>Bitcoin wallet &amp; coordinator</p>
                     <h1 id="headline">CoinJoin,<br><em>in motion.</em></h1>
-                    <p class="lead">Kompaktor lets Bitcoin wallets combine coins and settle payments in one shared transaction.</p>
+                    <p class="lead">Kompaktor brings coins and payments together in one Bitcoin transaction.</p>
                     <div class="actions">
-                        <a class="primary" href="#round">Explore a round <svg class="icon down" aria-hidden="true"><use href="#arrow"/></svg></a>
+                        <a class="primary" href="#round">Follow a coin <svg class="icon down" aria-hidden="true"><use href="#arrow"/></svg></a>
                         <a class="secondary" href="#setup">Run locally <svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a>
                     </div>
                 </div>
-                <figure class="current">
-                    <canvas id="water" class="surface" aria-hidden="true"></canvas>
-                    <noscript><img class="surface" src="./current.webp" alt=""></noscript>
+                <figure class="current" id="transaction" aria-label="Bitcoin transaction explorer">
+                    <div class="tx-flow">
+                        <canvas id="water" class="surface" aria-hidden="true"></canvas>
+                        <noscript><img class="surface" src="./current.webp" alt="Four inputs enter a CoinJoin and create four new Bitcoin outputs."></noscript>
+                        <div class="tx-sides" hidden>
+                            <div class="port-list ins"><p class="side-label">Inputs <small>· sats</small></p><div id="inputs"></div></div>
+                            <div class="port-list outs"><p class="side-label">Outputs <small>· sats</small></p><div id="outputs"></div></div>
+                            <div class="bitcoin" aria-hidden="true">
+                                <svg viewBox="0 0 42 46" fill="currentColor">
+                                    <path fill-rule="evenodd" d="M13 2h3v6h6V2h3v6c7 .5 11 3.3 11 8.1 0 3-1.6 5.3-4.7 6.4 4.2.9 6.7 3.3 6.7 7.2 0 6-4.5 9.1-13 9.3v5h-3v-5h-6v5h-3v-5H5l1-5h4V13H5V8h8zm4 11v7.5h5.5c4.3 0 6.2-1.3 6.2-3.8S26.6 13 22.5 13zm0 12v9h6c5.1 0 7.4-1.4 7.4-4.5S28 25 23 25z"/>
+                                </svg>
+                            </div>
+                        </div>
+                    </div>
                     <figcaption class="flow-caption">
-                        <span class="flow-summary"><span class="line-key" aria-hidden="true"></span>6 inputs <svg class="icon" aria-hidden="true"><use href="#arrow"/></svg>4 outputs</span>
-                        <button class="stir" type="button" title="Drag across the current or press to stir" hidden><svg class="icon" aria-hidden="true"><use href="#hand"/></svg>Stir the flow</button>
+                        <div class="tx-picker" role="group" aria-label="View a CoinJoin" hidden>
+                            <span>Round</span>
+                            <button aria-pressed="false" aria-label="Round 01">01</button>
+                            <button aria-pressed="true" aria-label="Round 02">02</button>
+                            <button aria-pressed="false" aria-label="Round 03">03</button>
+                        </div>
+                        <span class="tx-fee" id="fee">892 sats fee</span>
+                        <span id="tx-status" class="sr" role="status"></span>
+                        <button class="stir" type="button" aria-label="Stir the flow" title="Drag across the current or press to stir" hidden><svg class="icon" aria-hidden="true"><use href="#hand"/></svg><span>Stir the flow</span></button>
                         <button class="circle" id="motion" type="button" aria-label="Pause flow" hidden><svg class="icon" aria-hidden="true"><use href="#pause"/></svg></button>
                     </figcaption>
                 </figure>
@@ -71,10 +96,35 @@
         <section id="round" class="wrap block explorer" aria-labelledby="round-name">
             <div class="section-head">
                 <div>
-                    <p class="overline">Regtest replay</p>
-                    <h2 id="round-name">Inside a <em>CoinJoin.</em></h2>
+                    <p class="overline">Three connected transactions</p>
+                    <h2 id="round-name">Follow <em>a coin.</em></h2>
                 </div>
-                <p>Three test wallets shared one round. Explore the recorded figures and wallet screens. The animation shows the flow without mapping inputs to outputs.</p>
+                <p>A Bitcoin output can become an input in a later round. Select an amount to follow that coin between two transactions.</p>
+            </div>
+            <div class="chain" hidden>
+                <div class="map" role="group" aria-label="Coins spent in later rounds">
+                    <svg aria-hidden="true" viewBox="0 0 1000 300" preserveAspectRatio="none"></svg>
+                    <div class="joins"></div>
+                    <div class="transfers"></div>
+                </div>
+                <div class="edge-detail">
+                    <div aria-live="polite" aria-atomic="true">
+                        <h3 id="edge-value">2,023,396 sats</h3>
+                        <p id="edge-path"></p>
+                    </div>
+                    <button class="text-link" id="trace">View transaction <svg class="icon up" aria-hidden="true"><use href="#arrow"/></svg></button>
+                </div>
+            </div>
+            <noscript><p class="prose">Round 2 created a 2,023,396-sat output. Round 3 spent it alongside five other inputs. Another coin worth 1,549,776 sats went straight from round 1 to round 3.</p></noscript>
+            <p class="map-note">Four wallets took part in this local demonstration. Each line connects an output to the exact input that spent it. The swirls inside a CoinJoin are illustrative. They don’t identify which participant received which output.</p>
+        </section>
+        <section class="wrap block explorer wallet-example" id="wallet" aria-labelledby="wallet-name">
+            <div class="section-head">
+                <div>
+                    <p class="overline">Inside the wallet</p>
+                    <h2 id="wallet-name">What <em>changed?</em></h2>
+                </div>
+                <p>One wallet joined all three rounds. See its transactions, payments and final coin in the dashboard.</p>
             </div>
             <nav id="view-tabs" class="views" aria-label="Round views">
                 <a href="#mixing">Mixing</a>
@@ -84,27 +134,27 @@
             <div class="view" id="mixing">
                 <div class="reading">
                     <p class="eyebrow">Total output volume</p>
-                    <h3>5,998,832 <small>sats</small></h3>
-                    <p>Each wallet contributed two coins. The final transaction had three wallet outputs and a standard payment of 31,000 sats.</p>
+                    <h3>6,048,682 <small>sats</small></h3>
+                    <p>Round 2 combined two coins from round 1 with two other inputs. Three outputs went to wallets in the round and 31,000 sats went to a standard payment.</p>
                     <dl>
-                        <div><dt>Six inputs</dt><dd>6,000,000 sats</dd></div>
-                        <div><dt>Mining fee</dt><dd>1,168 sats</dd></div>
-                        <div><dt>Four outputs</dt><dd>5,998,832 sats</dd></div>
+                        <div><dt>Four inputs</dt><dd>6,049,574 sats</dd></div>
+                        <div><dt>Mining fee</dt><dd>892 sats</dd></div>
+                        <div><dt>Four outputs</dt><dd>6,048,682 sats</dd></div>
                     </dl>
                 </div>
                 <figure>
                     <a class="shot" href="./round/mixing.png" aria-label="Enlarge the mixing dashboard" data-zoom>
-                        <img src="./round/mixing.png" width="1366" height="900" fetchpriority="low" decoding="async" alt="The regtest wallet during output registration, with six inputs and no outputs registered yet.">
+                        <img src="./round/mixing.png" width="1366" height="900" fetchpriority="low" decoding="async" alt="Round 2 has four inputs and four outputs. The wallet links to its coins in rounds 1 and 3.">
                         <span><svg class="icon" aria-hidden="true"><use href="#expand"/></svg></span>
                     </a>
-                    <figcaption>During the round · Output registration</figcaption>
+                    <figcaption>Round 2 · Wallet connections</figcaption>
                 </figure>
             </div>
             <div class="view" id="payments">
                 <div class="reading">
                     <p class="eyebrow">Estimated cut-through</p>
                     <h3>70,000 <small>sats</small></h3>
-                    <p>The middle wallet received one interactive payment and sent another in the same round. The smaller amount estimates how much passed through.</p>
+                    <p>In round 2 the wallet received one interactive payment and sent another. The smaller amount estimates how much passed through.</p>
                     <dl>
                         <div><dt>Received</dt><dd>125,000 sats</dd></div>
                         <div><dt>Sent</dt><dd>70,000 sats</dd></div>
@@ -116,17 +166,17 @@
                         <img src="./round/payments.png" width="1366" height="900" loading="lazy" decoding="async" alt="Cut-through in the middle wallet, with 70,000 sats matched in one completed round.">
                         <span><svg class="icon" aria-hidden="true"><use href="#expand"/></svg></span>
                     </a>
-                    <figcaption>After the round · Interactive payments</figcaption>
+                    <figcaption>Round 2 · Interactive payments</figcaption>
                 </figure>
             </div>
             <div class="view" id="coins">
                 <div class="reading">
-                    <p class="eyebrow">Middle wallet</p>
+                    <p class="eyebrow">Final wallet balance</p>
                     <h3>2 <small>coins</small> <span>→</span> 1</h3>
-                    <p>Two coins became one wallet output. This counts consolidation separately from payments. The wallet’s anonymity set of six is a coin-based estimate. Three wallets took part.</p>
+                    <p>In round 3, the wallet combined its output from round 2 with a new coin. Three wallets contributed six inputs. The anonymity set is a coin-based estimate.</p>
                     <dl>
                         <div><dt>Coins consolidated</dt><dd>1</dd></div>
-                        <div><dt>Output value</dt><dd>2,023,598 sats</dd></div>
+                        <div><dt>Output value</dt><dd>2,373,078 sats</dd></div>
                         <div><dt>Wallet anon set</dt><dd>6</dd></div>
                     </dl>
                 </div>
@@ -135,7 +185,7 @@
                         <img src="./round/coins.png" width="1366" height="900" loading="lazy" decoding="async" alt="The Coins tab after the round, with one mixed coin and a displayed anonymity set of six.">
                         <span><svg class="icon" aria-hidden="true"><use href="#expand"/></svg></span>
                     </a>
-                    <figcaption>After the round · Coin inventory</figcaption>
+                    <figcaption>Round 3 · Coin inventory</figcaption>
                 </figure>
             </div>
         </section>
@@ -144,7 +194,7 @@
                 <p class="overline">Protocol</p>
                 <h2 id="protocol-name">How wallets<br><em>coordinate.</em></h2>
                 <p class="prose">A coordinator organizes the round. Each wallet chooses its coins, checks the proposed transaction and signs its own inputs.</p>
-                <a class="text-link" href="https://github.com/Kukks/Kompaktor/tree/feat/nbullet-p521-ui#how-it-works">Read the protocol notes <svg class="icon" aria-hidden="true"><use href="#out"/></svg></a>
+                <a class="text-link" href="https://github.com/Kukks/Kompaktor/tree/master#how-it-works">Read the protocol notes <svg class="icon" aria-hidden="true"><use href="#out"/></svg></a>
             </div>
             <div class="phases">
                 <details open>
@@ -169,27 +219,25 @@
             <div class="wrap block split">
                 <div>
                     <p class="overline">Local setup</p>
-                    <h2 id="setup-name">Run on <em>regtest.</em></h2>
-                    <p class="prose">Start in a new directory with Git, the .NET 10 SDK and Docker Compose. Use disposable test coins and a fresh wallet. This is experimental software.</p>
-                    <a class="text-link" href="https://github.com/Kukks/Kompaktor/tree/feat/nbullet-p521-ui#getting-started">Full setup guide <svg class="icon" aria-hidden="true"><use href="#out"/></svg></a>
+                    <h2 id="setup-name">Run it <em>locally.</em></h2>
+                    <p class="prose">Use Git, the .NET 10 SDK and Docker Compose. The demo runs a wallet and coordinator on your computer with a private Bitcoin test network. Use a fresh wallet and test coins only.</p>
+                    <a class="text-link" href="https://github.com/Kukks/Kompaktor/tree/master#getting-started">Full setup guide <svg class="icon" aria-hidden="true"><use href="#out"/></svg></a>
                 </div>
                 <div class="commands">
                     <div>
                         <h3>Clone both dependencies with the app</h3>
-                        <pre><code>git clone --branch feat/nbullet-p521-ui --recurse-submodules https://github.com/Kukks/Kompaktor.git
+                        <pre><code>git clone --recurse-submodules https://github.com/Kukks/Kompaktor.git
 cd Kompaktor</code><button type="button" data-copy aria-label="Copy commands to clone the repository" hidden><svg class="icon" aria-hidden="true"><use href="#copy"/></svg></button></pre>
                     </div>
                     <div>
-                        <h3>Start Bitcoin Core and check the network</h3>
-                        <pre><code>docker compose -f Kompaktor.Tests/docker-compose.yml up -d bitcoind
-docker compose -f Kompaktor.Tests/docker-compose.yml exec bitcoind bitcoin-cli -datadir=/data -regtest -rpcport=43782 -rpcwait getblockchaininfo</code><button type="button" data-copy aria-label="Copy commands to start the node" hidden><svg class="icon" aria-hidden="true"><use href="#copy"/></svg></button></pre>
-                        <p>Check that <code>chain</code> reads <code>regtest</code> before continuing.</p>
+                        <h3>Start a local Bitcoin node</h3>
+                        <pre><code>docker compose -f Kompaktor.Tests/docker-compose.yml up -d bitcoind</code><button type="button" data-copy aria-label="Copy commands to start the node" hidden><svg class="icon" aria-hidden="true"><use href="#copy"/></svg></button></pre>
                     </div>
                     <div>
-                        <h3>Launch the wallet on loopback</h3>
-                        <pre><code>dotnet run --project Kompaktor.Web --no-launch-profile -- --urls http://127.0.0.1:58794 --Bitcoin:Network regtest --Wallet:Path ./regtest.db --Kompaktor:MinInputCount 2 --Kompaktor:InputRegistrationSoftTimeout 00:00:08</code><button type="button" data-copy aria-label="Copy commands to launch the wallet" hidden><svg class="icon" aria-hidden="true"><use href="#copy"/></svg></button></pre>
+                        <h3>Open a demo wallet</h3>
+                        <pre><code>dotnet run --project Kompaktor.Web --launch-profile LocalDemo</code><button type="button" data-copy aria-label="Copy commands to launch the wallet" hidden><svg class="icon" aria-hidden="true"><use href="#copy"/></svg></button></pre>
                     </div>
-                    <p>Open <code>http://127.0.0.1:58794</code> on this computer and confirm the RegTest label.</p>
+                    <p>Visit <code>http://127.0.0.1:58794</code> on this computer. The setup guide shows how to fund the demo with test coins.</p>
                     <span id="feedback" role="status"></span>
                 </div>
             </div>
@@ -197,8 +245,8 @@ docker compose -f Kompaktor.Tests/docker-compose.yml exec bitcoind bitcoin-cli -
     </main>
     <footer class="wrap">
         <a class="brand" href="#top"><img src="./mark.svg" width="28" height="28" alt="">Kompaktor</a>
-        <a href="https://github.com/Kukks/Kompaktor/blob/feat/nbullet-p521-ui/docs/validation.md">Validation notes</a>
-        <a href="https://github.com/Kukks/Kompaktor/tree/feat/nbullet-p521-ui">Source code</a>
+        <a href="https://github.com/Kukks/Kompaktor/blob/master/docs/validation.md">Validation notes</a>
+        <a href="https://github.com/Kukks/Kompaktor/tree/master">Source code</a>
         <a class="to-top" href="#top">Back to top <svg class="icon up" aria-hidden="true"><use href="#arrow"/></svg></a>
     </footer>
     <dialog id="zoom" aria-label="Wallet screen">
