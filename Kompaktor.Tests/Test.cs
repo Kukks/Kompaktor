@@ -1587,6 +1587,127 @@ public class Test
         }
     }
 
+    [Theory]
+    [InlineData(4, 766_000, 682_000)]
+    [InlineData(6, 1_621_000, 1_409_000)]
+    [InlineData(12, 8_070_000, 7_510_000)]
+    public async Task CanSettleMerchantInvoices(int count, long total, long cutThrough)
+    {
+        using var sample = typeof(Test).Assembly.GetManifestResourceStream("MerchantExample")!;
+        using var reader = new StreamReader(sample);
+        var html = await reader.ReadToEndAsync();
+        var data = html.Split("id=\"merchant-data\">")[1].Split("</script>")[0];
+        using var document = JsonDocument.Parse(data);
+        var invoices = document.RootElement.GetProperty("invoices").Deserialize<long[][]>()!;
+        var recorded = document.RootElement.GetProperty("rounds").EnumerateArray()
+            .Single(r => r.GetProperty("inputs").GetArrayLength() == count);
+        var funds = recorded.GetProperty("inputs").Deserialize<long[]>()!;
+        var indices = Enumerable.Range(0, count).ToArray();
+        var merchants = indices.Select(i => new Wallet(Network, new Mnemonic(Wordlist.English, WordCount.Twelve),
+            _loggerFactory.CreateLogger($"Merchant_{i}"))).ToArray();
+        var coins = new Coin[count];
+        var payments = new List<(int Sender, int Receiver, string Id)>();
+        var received = new long[count];
+        var paid = new long[count];
+        var chain = await RPC.SendCommandAsync("getblockchaininfo");
+        Assert.Equal("regtest", chain.Result["chain"]!.ToString());
+        foreach (var i in indices)
+        {
+            await CashCow(RPC, merchants[i].GetAddress(), Money.Satoshis(funds[i]), [merchants[i]]);
+            coins[i] = Assert.Single(await merchants[i].GetCoins());
+            Assert.Equal(funds[i], coins[i].Amount.Satoshi);
+        }
+        await RPC.GenerateAsync(1);
+        foreach (var i in indices)
+        {
+            foreach (var j in indices.Where(j => j != i))
+            {
+                var amount = invoices[i][j];
+                var request = await merchants[j].RequestPayment(Money.Satoshis(amount));
+                Assert.NotNull(request.KompaktorKey);
+                await merchants[i].SchedulePayment(request.Destination, request.Amount,
+                    request.KompaktorKey.ToXPubKey(), urgent: false, id: request.Id);
+                payments.Add((i, j, request.Id));
+                received[j] += amount;
+                paid[i] += amount;
+            }
+        }
+        Assert.Equal(total, paid.Sum());
+        Assert.Equal(cutThrough, indices.Sum(i => Math.Min(received[i], paid[i])));
+
+        using var manager = new KompaktorRoundManager(Network, Blockchain, SecureRandom.Instance, _loggerFactory,
+            new KompaktorCoordinatorOptions
+            {
+                UseBulletproofs = true, MinInputCount = count, InputRegistrationSoftTimeout = TimeSpan.FromSeconds(15),
+                InputTimeout = TimeSpan.FromMinutes(3), OutputTimeout = TimeSpan.FromMinutes(6),
+                SigningTimeout = TimeSpan.FromMinutes(2)
+            });
+        var round = manager.GetOperator(await manager.CreateRound())!;
+        var api = new LocalKompaktorRoundApiFactory(round);
+        var clients = new List<KompaktorRoundClient>();
+        try
+        {
+            foreach (var merchant in merchants)
+            {
+                var relay = new KompaktorMessagingApi(merchant._logger, round, round);
+                clients.Add(new KompaktorRoundClient(SecureRandom.Instance, Network, round, api,
+                    [
+                        new InteractivePaymentReceiverBehaviorTrait(merchant, relay),
+                        new InteractivePaymentSenderBehaviorTrait(merchant, relay)
+                        {
+                            // All wallets share one process here. Require every receipt even on a busy runner.
+                            IntentPayTimeout = TimeSpan.FromMinutes(2)
+                        },
+                        new ConsolidationBehaviorTrait(),
+                        new SelfSendChangeBehaviorTrait(() => merchant.GetAddress().ScriptPubKey, TimeSpan.FromSeconds(30))
+                    ], merchant, merchant._logger));
+            }
+            await Task.WhenAll(clients.Select(c => c.PhasesTask)).WaitAsync(TimeSpan.FromMinutes(12));
+            Assert.Equal(KompaktorStatus.Completed, round.Status);
+            var id = round.GetTransaction(Network)!.GetHash();
+            Assert.All(clients, client => Assert.Equal(id, client.Round.GetTransaction(Network)!.GetHash()));
+            var block = await RPC.GetBlockAsync((await RPC.GenerateAsync(1)).Single());
+            var tx = Assert.Single(block.Transactions, t => t.GetHash() == id);
+            Assert.Equal(count, tx.Inputs.Count);
+            Assert.All(coins, coin => Assert.Contains(tx.Inputs, input => input.PrevOut == coin.Outpoint));
+            Assert.All(tx.Outputs, o => Assert.True(o.ScriptPubKey.IsScriptType(ScriptType.P2WPKH)));
+            foreach (var (sender, receiver, invoice) in payments)
+            {
+                var outgoing = Assert.Contains(invoice, merchants[sender].PaymentProofs);
+                var incoming = Assert.Contains(invoice, merchants[receiver].PaymentProofs);
+                Assert.Equal(id, outgoing.TxId);
+                Assert.Equal(id, incoming.TxId);
+                Assert.Equal(invoices[sender][receiver], outgoing.PaymentAmount);
+                Assert.Equal(outgoing.PaymentAmount, incoming.PaymentAmount);
+                Assert.True(outgoing.Verify());
+                Assert.True(incoming.Verify());
+            }
+
+            var rate = round.RoundEventCreated.FeeRate;
+            long closing = 0;
+            foreach (var i in indices)
+            {
+                var merchant = merchants[i];
+                merchant.AddTransaction(tx);
+                Assert.Empty(await merchant.GetInboundPendingPayments(true));
+                Assert.Empty(await merchant.GetOutboundPendingPayments(true));
+                var outputs = await merchant.GetCoins();
+                var available = coins[i].EstimateEffectiveValue(rate).Satoshi + received[i] - paid[i];
+                Assert.Equal(available, outputs.Sum(c => c.TxOut.EffectiveCost(rate).Satoshi));
+                closing += outputs.Sum(c => c.Amount.Satoshi);
+            }
+            Assert.Equal(tx.Outputs.Sum(o => o.Value.Satoshi), closing);
+            _loggerFactory.CreateLogger("Settlement").LogInformation(
+                "{Payments} invoices, {Inputs} inputs, {Outputs} outputs, {Size} vB, {Fees} sats in fees",
+                payments.Count, count, tx.Outputs.Count, tx.GetVirtualSize(), funds.Sum() - closing);
+        }
+        finally
+        {
+            foreach (var client in clients)
+                client.Dispose();
+        }
+    }
+
     [Fact]
     public async Task CanDoInteractivePaymentsMesh()
     {

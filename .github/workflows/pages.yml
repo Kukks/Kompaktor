@@ -25,6 +25,7 @@ jobs:
         run: |
           node --check site/current.js
           node --check site/site.js
+          node --check site/settlement.js
           node --test Kompaktor.Tests/SiteFlow.test.mjs
       - uses: actions/upload-pages-artifact@v5
         with:

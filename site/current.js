@@ -27,7 +27,7 @@
     const buttons = [...picker.querySelectorAll('button')];
     const ports = [byId('inputs'), byId('outputs')];
     let round = rounds[1];
-    let traced, chosen;
+    let traced;
 
     function coinLabel(coin, input, index) {
         const value = input ? coin.value : coin;
@@ -47,7 +47,6 @@
             label.classList.toggle('traced', link === traced);
             label.addEventListener('click', () => {
                 selectRound(id, link);
-                ports[input ? 1 : 0].children[input ? link.vout : link.vin].focus({ preventScroll: true });
             });
         } else {
             hint.textContent = input ? 'New input' : round.id === 2 && index === 3 ? 'Payment' : 'Unspent';
@@ -63,7 +62,42 @@
         return (input ? round.inputs : round.outputs).length;
     }
 
+    let trip, queued;
+    const hopSeconds = 1.05;
+
+    function startTrip(id) {
+        const ghost = flow.cloneNode(true);
+        ghost.inert = true;
+        ghost.setAttribute('aria-hidden', 'true');
+        ghost.querySelectorAll('[id]').forEach(node => node.removeAttribute('id'));
+        flow.after(ghost);
+        canvas.parentElement.classList.add('panning');
+        const from = Math.min(round.id, id), to = Math.max(round.id, id);
+        trip = { ghost, old: lanes.slice(), direction: Math.sign(id - round.id), t: 0,
+            spends: links.filter(l => l.from === from && l.to === to) };
+    }
+
+    function endTrip() {
+        trip.ghost.remove();
+        trip = undefined;
+        flow.style.removeProperty('transform');
+        canvas.parentElement.classList.remove('panning');
+        canvas.parentElement.style.removeProperty('--port-ink');
+        if (queued) {
+            const target = queued;
+            queued = undefined;
+            selectRound(...target);
+        }
+    }
+
     function selectRound(id, link) {
+        if (trip) {
+            queued = id !== round.id || link !== traced ? [id, link] : undefined;
+            return;
+        }
+        if (width && id === round.id && link === traced) return;
+        if (width && id !== round.id && !paused && !reduce.matches && visible && !document.hidden)
+            startTrip(id);
         round = rounds[id - 1];
         traced = link;
         ports.forEach((list, side) => list.replaceChildren(...(side ? round.outputs : round.inputs)
@@ -73,76 +107,15 @@
         byId('tx-status').textContent = 'CoinJoin ' + id + ', ' + round.inputs.length + ' inputs, ' +
             round.outputs.length + ' outputs, ' + round.fee + ' sats fee.' +
             (link ? ' Following ' + format(link.value) + ' sats.' : '');
-        if (link) highlight(link);
+        if (link && width) {
+            const toInput = link.to === id;
+            ports[toInput ? 0 : 1].children[toInput ? link.vin : link.vout].focus({ preventScroll: true });
+        }
         if (width) {
             eddies.length = 0;
             seedFlow();
             render(0);
         }
-    }
-
-    const map = document.querySelector('.map');
-    const routes = new Map();
-    function highlight(link) {
-        chosen = link;
-        for (const [other, { button, line }] of routes) {
-            button.setAttribute('aria-pressed', String(other === link));
-            line.classList.toggle('selected', other === link);
-        }
-        byId('edge-value').textContent = format(link.value) + ' sats';
-        byId('edge-path').textContent = 'Round ' + link.from + ', output #' + link.vout +
-            ' → Round ' + link.to + ', input #' + link.vin;
-        byId('trace').textContent = 'See round ' + link.to + ' ↑';
-    }
-
-    function explore(id, link) {
-        selectRound(id, link);
-        const target = byId('transaction');
-        target.scrollIntoView({ block: 'center' });
-        (link ? ports[0].children[link.vin] : buttons[id - 1]).focus({ preventScroll: true });
-    }
-
-    function buildMap() {
-        const x = id => 110 + (id - 1) * 390;
-        const svg = map.querySelector('svg');
-        for (const r of rounds) {
-            const node = document.createElement('button');
-            node.className = 'join';
-            node.style.left = x(r.id) / 10 + '%';
-            node.title = 'View round ' + r.id + ', ' + r.inputs.length + ' inputs, ' + r.outputs.length + ' outputs';
-            const title = document.createElement('b');
-            title.textContent = '0' + r.id;
-            const size = document.createElement('span');
-            size.textContent = r.inputs.length + ' in · ' + r.outputs.length + ' out';
-            node.append('Round ', title, ' ', size);
-            node.addEventListener('click', () => explore(r.id));
-            map.querySelector('.joins').append(node);
-        }
-        const used = new Set();
-        for (const link of links) {
-            const start = x(link.from), end = x(link.to);
-            const mid = link.to - link.from > 1 ? 264 : used.has(start) ? 183 : 49;
-            used.add(start);
-            const level = (4 * mid - 123) / 3;
-            const path = document.createElementNS(svg.namespaceURI, 'path');
-            path.setAttribute('d', 'M' + start + ' 123 C' + start + ' ' + level + ' ' + end + ' ' + level + ' ' + end + ' 123');
-            const line = document.createElementNS(svg.namespaceURI, 'g');
-            line.append(path, path.cloneNode(), path.cloneNode());
-            svg.append(line);
-            const button = document.createElement('button');
-            button.className = 'transfer';
-            button.style.left = (start + end) / 20 + '%';
-            button.style.top = mid / 3 + '%';
-            button.textContent = format(link.value);
-            button.setAttribute('aria-label', format(link.value) + ' sats, round ' + link.from + ' output ' + link.vout +
-                ' to round ' + link.to + ' input ' + link.vin);
-            map.querySelector('.transfers').append(button);
-            routes.set(link, {button, line});
-            button.onclick = line.onclick = () => highlight(link);
-        }
-        highlight(links.find(l => l.from === 2 && l.vout === 0));
-        byId('trace').onclick = () => explore(chosen.to, chosen);
-        document.querySelector('.chain').hidden = false;
     }
 
     function random() {
@@ -161,7 +134,8 @@
             });
         }
         const wake = Array.from({ length: samples + 1 }, () => ({ x: 0, y: 0, vx: 0, vy: 0 }));
-        lanes.push({ kind, index, hue, grains, weight, wake, path: new Float32Array(2 * (samples + 1)) });
+        const offset = kind ? index / (portsCount(kind < 0) - 1) : 0;
+        lanes.push({ kind, index, offset, hue, grains, weight, scatter, wake, path: new Float32Array(2 * (samples + 1)) });
     }
 
     function seedFlow() {
@@ -188,6 +162,7 @@
 
     function resize() {
         const box = canvas.getBoundingClientRect();
+        if (!box.width || !box.height) return;
         width = box.width;
         height = box.height;
         scale = Math.min(1.75, devicePixelRatio || 1, 1800 / width);
@@ -214,13 +189,12 @@
         path[s + 1] = y * .844 - x * .536;
     }
 
-    function shape({ kind, index: i, path }) {
+    function shape({ kind, index: i, offset: f, path }) {
         if (!kind) {
             for (let n = 0; n <= samples; n++) orbit(path, n * 2, n / samples * tau, i);
             return;
         }
 
-        const f = i / (portsCount(kind < 0) - 1);
         const bend = .11 * sin(time * .31 + i);
         const end = kind < 0 ? 4.45 - f * 1.57 : 5.95 + 1.37 * f;
         orbit(path, 0, end, i + 5);
@@ -301,7 +275,7 @@
             }
         }
         ctx.lineWidth = .68;
-        ctx.globalAlpha = .44;
+        ctx.globalAlpha = .23;
         ctx.stroke();
         ctx.beginPath();
         for (let n = 0; n <= samples; n++)
@@ -333,6 +307,71 @@
         ctx.stroke();
     }
 
+    function paint(bands, x, dt, moving) {
+        if (Math.abs(x) >= width) return;
+        ctx.save();
+        ctx.translate(x, 0);
+        const haze = ctx.createRadialGradient(cx, cy, 0, cx, cy, radius * 1.55);
+        haze.addColorStop(0, '#0f535b08');
+        haze.addColorStop(.55, '#0967613b');
+        haze.addColorStop(1, '#04645c00');
+        ctx.fillStyle = haze;
+        ctx.fillRect(0, 0, width, height);
+        ctx.lineCap = 'round';
+        ctx.globalCompositeOperation = 'lighter';
+        for (const band of bands) {
+            shape(band);
+            if (moving) carryWake(band, dt);
+            filaments(band);
+            drawLane(band, dt);
+        }
+        ctx.restore();
+    }
+
+    function connect(spend, left, progress) {
+        const y0 = (.19 + .64 * spend.vout / (rounds[spend.from - 1].outputs.length - 1)) * height;
+        const y1 = (.19 + .64 * spend.vin / (rounds[spend.to - 1].inputs.length - 1)) * height;
+        const x = t => left + (.834 + .372 * t) * width;
+        const y = t => y0 + (y1 - y0) * t * t * (3 - 2 * t);
+        const focus = !traced || traced === spend;
+        ctx.strokeStyle = focus ? '#ffb566' : '#7cc6bd';
+        ctx.globalAlpha = .68;
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        for (let i = 0; i <= 42; i++) ctx.lineTo(x(i / 42), y(i / 42));
+        ctx.stroke();
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = focus ? '#ffe4ba' : '#90f7ee';
+        for (let n = 0; n < 36; n++) {
+            const u = (n / 36 + progress * .87) % 1;
+            const wave = 7 * sin(u * PI) * sin(13 * u + n * 2.4 + time * 6);
+            ctx.fillRect(x(u), y(u) + wave - 1, n % 5 ? 2 : 5, 1.8);
+        }
+        const distance = Math.abs(x(.5) / width - .5);
+        if (distance >= .27) return;
+        ctx.globalAlpha = Math.min(1, (.27 - distance) * 12);
+        const label = format(spend.value) + ' sats';
+        ctx.font = '650 ' + Math.max(11, Math.min(15, width / 44)) + 'px Manrope, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText(label, x(.5), Math.min(y0, y1) - 14);
+        ctx.globalAlpha = 1;
+    }
+
+    function pan(dt, moving) {
+        const { ghost, old, direction, spends, t } = trip;
+        const c = cos(t * PI);
+        const progress = .5 - c * (.29 + .21 * c * c);
+        const out = -direction * progress * width * 1.04;
+        const into = out + direction * width * 1.04;
+        flow.style.transform = 'translateX(' + into + 'px)';
+        ghost.style.transform = 'translateX(' + out + 'px)';
+        canvas.parentElement.style.setProperty('--port-ink', Math.max(0, 1 - 4.5 * Math.min(progress, 1 - progress)));
+        paint(old, out, dt, false);
+        paint(lanes, into, dt, moving);
+        ctx.globalCompositeOperation = 'lighter';
+        for (const spend of spends) connect(spend, Math.min(out, into), direction * t + 1);
+    }
+
     function render(dt) {
         time += dt;
         for (let i = eddies.length - 1; i >= 0; i--) {
@@ -346,22 +385,10 @@
         ctx.setTransform(scale, 0, 0, scale, 0, 0);
         ctx.globalCompositeOperation = 'source-over';
         ctx.clearRect(0, 0, width + 1, height + 1);
-        const haze = ctx.createRadialGradient(cx, cy, 0, cx, cy, radius * 1.55);
-        haze.addColorStop(0, '#0f535b08');
-        haze.addColorStop(.55, '#0967613b');
-        haze.addColorStop(1, '#04645c00');
-        ctx.fillStyle = haze;
-        ctx.fillRect(0, 0, width, height);
-        ctx.lineCap = 'round';
-        ctx.globalCompositeOperation = 'lighter';
         const moving = stirring || eddies.length;
         stirring = false;
-        for (const band of lanes) {
-            shape(band);
-            if (moving) carryWake(band, dt);
-            filaments(band);
-            drawLane(band, dt);
-        }
+        if (trip) pan(dt, moving);
+        else paint(lanes, 0, dt, moving);
 
         blur.clearRect(0, 0, glow.width, glow.height);
         blur.drawImage(canvas, 0, 0, glow.width, glow.height);
@@ -374,6 +401,10 @@
     function frame(now) {
         const dt = last ? Math.min((now - last) / 1000, .045) : 0;
         last = now;
+        if (trip) {
+            trip.t += dt * (queued ? 3.2 : 1) / hopSeconds;
+            if (trip.t >= 1) endTrip();
+        }
         render(dt);
         frameId = requestAnimationFrame(frame);
     }
@@ -382,15 +413,19 @@
         cancelAnimationFrame(frameId);
         last = 0;
         if (!paused && visible && !document.hidden) frameId = requestAnimationFrame(frame);
+        else if (trip) {
+            endTrip();
+            render(0);
+        }
         motion.setAttribute('aria-label', paused ? 'Play flow' : 'Pause flow');
         motion.querySelector('use').setAttribute('href', paused ? '#play' : '#pause');
         stirButton.hidden = paused;
         canvas.classList.toggle('still', paused);
-        map.classList.toggle('still', paused);
+        document.dispatchEvent(new CustomEvent('flowmotion', { detail: !paused }));
     }
 
     canvas.addEventListener('pointerdown', event => {
-        if (paused || !event.isPrimary) return;
+        if (paused || trip || !event.isPrimary) return;
         const box = canvas.getBoundingClientRect();
         pointer = { id: event.pointerId, x: (event.clientX - box.left - cx) / radius, y: (event.clientY - box.top - cy) / radius };
         canvas.setPointerCapture(event.pointerId);
@@ -412,10 +447,18 @@
         paused = reduce.matches;
         schedule();
     });
-    buildMap();
     flow.hidden = picker.hidden = false;
-    selectRound(2, chosen);
+    selectRound(2, links.find(l => l.from === 2 && l.vout === 0));
     buttons.forEach((button, i) => button.addEventListener('click', () => selectRound(i + 1)));
+    picker.addEventListener('keydown', event => {
+        if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+        event.preventDefault();
+        const pos = buttons.indexOf(event.target);
+        const target = event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1 :
+            Math.min(buttons.length - 1, Math.max(0, pos + (event.key === 'ArrowLeft' ? -1 : 1)));
+        buttons[target].focus({ preventScroll: true });
+        buttons[target].click();
+    });
     new ResizeObserver(resize).observe(canvas);
     new IntersectionObserver(([entry]) => {
         visible = entry.isIntersecting;

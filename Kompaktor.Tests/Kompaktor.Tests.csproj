@@ -21,6 +21,7 @@
     </ItemGroup>
 
     <ItemGroup>
+      <EmbeddedResource Include="../site/index.html" LogicalName="MerchantExample" />
       <ProjectReference Include="..\Kompaktor\Kompaktor.csproj" />
       <ProjectReference Include="..\Kompaktor.Blockchain\Kompaktor.Blockchain.csproj" />
       <ProjectReference Include="..\Kompaktor.Wallet\Kompaktor.Wallet.csproj" />

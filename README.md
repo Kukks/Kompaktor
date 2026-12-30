@@ -1,6 +1,6 @@
 # Kompaktor
 
-[Explore a recorded round](https://kukks.github.io/Kompaktor/) · [Run locally](#getting-started) · [Validation notes](docs/validation.md)
+[Explore three CoinJoins](https://kukks.github.io/Kompaktor/) · [Compare merchant fees](https://kukks.github.io/Kompaktor/#round) · [Run locally](#getting-started) · [Validation notes](docs/validation.md)
 
 Kompaktor is an experimental Bitcoin wallet and CoinJoin coordinator. Wallets use [WabiSabi](https://eprint.iacr.org/2021/206) credentials to register outputs, combine coins and make payments in a shared transaction. Try it with disposable coins on regtest.
 
@@ -198,7 +198,7 @@ Server-sent events update the dashboard. If the event stream drops, polling keep
 
 #### Reading the flow
 
-The animation uses the wallet’s own records and current round status. A connection requires the same wallet coin to appear as a recorded output and later as an input to its spending transaction. Equal amounts alone never create a link. Round numbers are local to the wallet. Drag to stir it, pause it or expand it. Motion follows the device’s reduced-motion preference. The readings keep updating while the animation is paused.
+The animation uses the wallet’s own records and current round status. A connection requires the same wallet coin to appear as a recorded output and later as an input to its spending transaction. Equal amounts alone never create a link. Round numbers are local to the wallet. Step backward or forward through rounds, pause the animation, drag to stir it or expand it. Motion follows the device’s reduced-motion preference. The readings keep updating while the animation is paused.
 
 | View | What it measures |
 |---|---|
@@ -213,7 +213,7 @@ For example, receiving 125,000 sats and sending 70,000 sats in the same round co
 #### Queueing payments
 
 - A Bitcoin address or ordinary Bitcoin payment URI creates a **standard CoinJoin payment**. The recipient can be offline.
-- **Request a payment** generates a one-time Kompaktor link and QR code. Paste the link into **Send in a round** for an interactive payment. The link supplies the amount and the recipient’s public key. Both wallets must join the same round. The sender can explicitly allow a standard output if the recipient is unavailable.
+- **Request a payment** generates a one-time Kompaktor link and QR code. Paste the link into **Send in a round** for an interactive payment. The link supplies the amount and the recipient’s public key. Both wallets must join the same round. The sender can explicitly allow a standard output if the recipient does not acknowledge the request in time. This can happen even if that wallet is online.
 - Queued payments are processed while auto-mix runs. **Consolidator** leaves them waiting. In **Settings → Mixing**, save the **Payments** profile and start or restart auto-mix. The legacy `selfSendDelaySeconds` setting has no effect on change timing.
 - **Queue several payments** accepts one link or one `address,amount_sats,optional label` per line. Review the mode and amount of each row. A rejected batch leaves the queue unchanged.
 
@@ -601,4 +601,6 @@ GitHub Actions runs on pushes to `master`, `main` and `feat/**` and pull request
 
 ## Project site
 
-The [round explorer](https://kukks.github.io/Kompaktor/) follows five Bitcoin outputs across three CoinJoins recorded with four disposable wallets. The static files in [site](site/) run locally by opening [index.html](site/index.html). The website has no wallet connection. See the [validation notes](docs/validation.md) for the transaction totals and how to interpret the connections.
+Use the [round explorer](https://kukks.github.io/Kompaktor/#transaction) to step between three recorded CoinJoins. Five outputs became inputs in later rounds. A separate [merchant comparison](https://kukks.github.io/Kompaktor/#round) shows how 4, 6 or 12 businesses paid each other in a single transaction. Choose a fee rate and a batching strategy, then inspect each merchant’s [incoming and outgoing payments](https://kukks.github.io/Kompaktor/#clearing).
+
+Open [site/index.html](site/index.html) locally to use the same examples without connecting a wallet. The [validation notes](docs/validation.md#merchant-payments) explain the measured transactions, estimated alternatives and transport limits.

@@ -228,8 +228,9 @@ section, .fold, .plan-utxo-list { overflow-x: auto; }
 }
 .flow-buttons .icon, .flow-context .icon, #setupMotion .icon { width: 17px; height: 17px; }
 #flowPanel button:hover, #setupMotion:hover { background-color: #22314a; color: #fff; }
-.flow-viewport { position: relative; height: clamp(262px, 24vw, 330px); }
-#flowCanvas, #setupCanvas { display: block; width: 100%; height: 100%; }
+.flow-viewport { position: relative; overflow: hidden; height: clamp(262px, 24vw, 330px); }
+.flow-screen { position: absolute; inset: 0; }
+.flow-screen canvas, #flowCanvas, #setupCanvas { display: block; width: 100%; height: 100%; }
 #flowCanvas { cursor: crosshair; touch-action: pan-y pinch-zoom; }
 .flow-gauge, .setup-mark {
     position: absolute;

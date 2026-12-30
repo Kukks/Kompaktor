@@ -116,6 +116,42 @@
         };
     }
 
+    let slide;
+
+    function stopSlide() {
+        if (!slide) return;
+        slide.enter.cancel();
+        slide.exit.cancel();
+        slide.outgoing.remove();
+        slide = undefined;
+    }
+
+    function visitRound(n, direction) {
+        stopSlide();
+        const screen = scene.canvas.closest('.flow-screen');
+        const move = screen && screen.animate && scene.visible && !scene.paused && !scene.motion.matches;
+        const outgoing = move && screen.cloneNode(true);
+        if (outgoing) {
+            outgoing.inert = true;
+            outgoing.setAttribute('aria-hidden', 'true');
+            outgoing.querySelectorAll('[id]').forEach(node => node.removeAttribute('id'));
+            outgoing.querySelector('canvas').getContext('2d').drawImage(scene.canvas, 0, 0);
+            screen.after(outgoing);
+        }
+        roundNumber = n;
+        render();
+        if (!outgoing) return;
+        const options = { duration: 720, easing: 'cubic-bezier(.44,0,.18,1)' };
+        const shifted = d => ({ transform: 'translateX(' + d * 100 + '%)', opacity: .4 });
+        const rest = { transform: 'translateX(0)', opacity: 1 };
+        const enter = screen.animate([shifted(direction), rest], options);
+        const exit = outgoing.animate([rest, shifted(-direction)], { ...options, fill: 'forwards' });
+        slide = { outgoing, enter, exit };
+        exit.onfinish = () => { if (slide?.exit === exit) stopSlide(); };
+    }
+
+    scene.canvas.addEventListener('motion', stopSlide);
+
     function showLinks(visual) {
         const list = get('flowLinks');
         list.hidden = view !== 'rounds' || !visual.links || visual.live ||
@@ -134,8 +170,7 @@
                 button.append(span);
             }
             button.onclick = () => {
-                roundNumber = n;
-                render();
+                visitRound(n, n == null || n > visual.n ? 1 : -1);
                 get('flowFocus').focus({ preventScroll: true });
             };
             list.append(button);
@@ -225,6 +260,7 @@
     }
 
     function choose(mode) {
+        stopSlide();
         if (mode === 'rounds') roundNumber = undefined;
         view = mode;
         for (const b of panel.querySelectorAll('[data-view]'))
@@ -245,8 +281,7 @@
             if (scene.data.current) list.unshift(undefined);
             if (!list.length) return;
             const i = Math.max(0, list.indexOf(roundNumber));
-            roundNumber = list[(i - direction + list.length) % list.length];
-            render();
+            visitRound(list[(i - direction + list.length) % list.length], direction);
             return;
         }
         const list = snapshot?.coins;

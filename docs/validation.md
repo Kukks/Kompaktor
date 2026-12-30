@@ -17,7 +17,7 @@ When upgrading, check the status of any outstanding payment before arranging a r
 
 ## Three connected transactions
 
-The [round explorer](https://kukks.github.io/Kompaktor/#round) replays three confirmed Bitcoin transactions from four disposable wallets and one local coordinator. Three wallets participated in each CoinJoin. We read the signed transactions and their previous outputs from Bitcoin Core to check the totals.
+The [round explorer](https://kukks.github.io/Kompaktor/#transaction) replays three confirmed Bitcoin transactions from four disposable wallets and one local coordinator. Three wallets participated in each CoinJoin. We read the signed transactions and their previous outputs from Bitcoin Core to check the totals.
 
 | Round | Inputs | Input sats | Outputs | Output sats | Mining fee in sats |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -41,9 +41,47 @@ In round 2 the pictured wallet received 125,000 sats and sent 70,000 sats intera
 
 The wallet consolidated two inputs into one output in each of rounds 2 and 3. That is a reduction of two coins across the entire replay. Its final coin was worth 2,373,078 sats. Its raw anonymity score of six is a wallet heuristic. There were three participating wallets in the final round.
 
+## Merchant payments
+
+The [merchant comparison](https://kukks.github.io/Kompaktor/#round) uses three separate Bitcoin Core regtest transactions. Each merchant brought one P2WPKH coin and paid every other merchant once using interactive requests. For example, each of 12 businesses received 11 payments and made 11 payments. The 132 invoices have 264 corresponding sender and receiver records.
+
+| Merchants | Payments | Paid (sats) | Cut-through (sats) | Inputs → outputs | Weight (WU) | Size (vB) | Fee (sats) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 12 | 766,000 | 682,000 | 4 → 4 | 1,622 | 406 | 800 |
+| 6 | 30 | 1,621,000 | 1,409,000 | 6 → 6 | 2,412 | 603 | 1,200 |
+| 12 | 132 | 8,070,000 | 7,510,000 | 12 → 22 | 6,022 | 1,506 | 3,020 |
+
+The clients used `LocalKompaktorRoundApiFactory` with Bulletproofs enabled, using the same payment behaviors as the [merchant integration test](../Kompaktor.Tests/Test.cs). For each invoice we checked that the sender and recipient recorded the same confirmed transaction. We also checked that no payments remained pending, every wallet agreed on the transaction, and the balances summed to the outputs. Core supplied transaction weight, virtual size and block inclusion. The number of change outputs can vary across runs. Repeating the 132 invoices with a longer acknowledgment window produced 34 outputs at 1,878 vB with a 3,764-sat fee. At 10 sat/vB that transaction would save 35,340 sats against merchant batches.
+
+[Payment cut-through](https://kukks.github.io/Kompaktor/#clearing) adds the smaller of receipts and payments for each business within one round. Merchant A received 744,000 sats and paid 675,000 in the largest run. Its 69,000-sat surplus minus a 200-sat fee raised its balance from 2,100,000 to 2,168,800 sats. This measures offsetting payments separately from coin consolidation. It does not identify which sats moved to any recipient.
+
+### Fee comparison
+
+The three alternatives are estimates for the same invoices. Following [Payjoin’s P2WPKH example](https://payjoin.org/), round up `10.5 + 68 × input count + 31 × output count` **per transaction**. With N merchants, individual sends use one input and two outputs per invoice. A batch per merchant uses one input and N outputs including change. The paired model gives each pair two inputs, two balance outputs and one combined payment to each of the N − 2 other merchants. We did not benchmark a Payjoin implementation.
+
+| Merchants | Individual sends (vB) | Merchant batches (vB) | Paired batches (vB) | Measured CoinJoin (vB) |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 | 1,692 | 812 | 542 | 406 |
+| 6 | 4,230 | 1,590 | 999 | 603 |
+| 12 | 18,612 | 5,412 | 3,114 | 1,506 |
+
+At an illustrative 10 sat/vB the 12 merchant batches would cost 54,120 sats, compared with 15,060 sats for the measured CoinJoin at that rate. The difference is 39,060 sats, or 72.2%. The model assumes all merchants are online and can receive interactively. Standard Bitcoin payments still require destination outputs.
+
+### What affects settlement
+
+The sender normally waits ten seconds for a recipient to acknowledge an interactive request. With the optional standard-output fallback enabled, one slow wallet can generate several ordinary payouts. Before the inbox fix, two repeats with four logical processors and all 12 wallets in one process sent 11 and 10 invoices that way respectively. Only the remaining 121 and 122 invoices had matching pairs of interactive receipts. Neither run contributed to the chart.
+
+The [inbox test](../Kompaktor.Tests/RoundEventTests.cs) reproduced a stalled acknowledgment when another payment handler was busy. The inbox now schedules waiting clients asynchronously so their work no longer holds the message lock. With the original ten-second limit the 12-merchant test passed both alone and alongside the other sizes. Both runs confirmed all 264 receipts and used 1,506 vB. With two logical processors, all 264 receipts also matched. That transaction used 23 outputs, 1,537 vB and 3,082 sats in fees. In a later full-suite run, six replies missed that deadline under load. The 126 interactive invoices had 252 signed receipts. We matched the six remaining amounts (517,000 sats in total) to standard outputs in the confirmed transaction. This round had 38 outputs, weighed 8,005 WU and used 2,002 vB at a cost of 4,012 test sats. At 10 sat/vB it would save 34,100 sats (63.0%) against merchant batches. The chart and individual merchant balances describe the 22-output run.
+
+In a separate check, two test wallets joined a round and a third stayed offline. The sender allowed a standard payout for only one of its two requests to the offline wallet. The confirmed transaction paid exactly 52,000 sats to that address. The other 69,000-sat invoice stayed queued and unreserved, with no output to its address. Neither request produced an interactive receipt.
+
+A separate run with six web wallets sharing one IP address hit the coordinator’s HTTP request limit. No transaction settled and Core still showed all six inputs unspent. The local runs demonstrate settlement and block space use. They do not measure throughput over HTTP.
+
 ## Recorded local results
 
-The [first Linux CI run](https://github.com/Kukks/Kompaktor/actions/runs/52739047644) passed all 848 tests, including the 828 cases in the unit-test job. The Windows Release run passed the same 848 tests and the new round-connection test (849 total, zero skipped) with .NET SDK 10.0.405 and Bitcoin Core 27.1 in regtest mode.
+The [first Linux CI run](https://github.com/Kukks/Kompaktor/actions/runs/52739047644) passed all 848 tests, including the 828 cases in the unit-test job. The Windows Release run passed all 848 tests plus a new round-connection test (849 total, zero skipped) with .NET SDK 10.0.405 and Bitcoin Core 27.1 in regtest mode. [Linux CI](https://github.com/Kukks/Kompaktor/actions/runs/52753665481) also passed the 849 tests and ten native checks.
+
+The subsequent Windows Release run passed all 853 tests, with no skips. It retained every baseline case and added the three merchant workloads and the inbox regression test. The workloads recorded 24, 60 and 264 signed receipts respectively. Those transactions used 406, 665 and 1,537 vB. As in the chart, every interactive invoice had both a sender and a recipient receipt.
 
 An upgrade check created two pending payments and one scheduled payment with the previous build at `5f4c129`. All 18 stored fields per payment matched after opening a copy of the database, rejecting an incomplete interactive request and batch, queueing a new standard payment, and restarting. The time shown in the schedule and reschedule prompt matched the Unix timestamp returned by the API.
 
@@ -60,14 +98,16 @@ dotnet test Kompaktor.Tests/Kompaktor.Tests.csproj --configuration Release
 dotnet publish Kompaktor.AotTest/Kompaktor.AotTest.csproj --configuration Release
 ```
 
+The full test run includes `CanSettleMerchantInvoices` for all three workloads. It reads the same invoice matrix as the website, creates and funds fresh wallets, and checks both signed receipts per invoice against the newly mined transaction. The chart records transactions with the default ten-second acknowledgment window. The integration test disables standard fallback and allows two minutes for acknowledgments because all the wallets share a process. It requires both receipts for every invoice, even if a slower run creates more change outputs and a different fee. Wallet defaults are unchanged.
+
 Run the published executable under `Kompaktor.AotTest/bin/Release/net10.0/<rid>/publish/`. Publishing alone does not run the checks. The NBullet test project also needs the .NET 8 runtime.
 
 ```sh
 dotnet test lib/NBullet/NBullet.Tests/NBullet.Tests.csproj --configuration Release
 ```
 
-To verify the published replay totals and all five spending links with Node.js, run `node --test Kompaktor.Tests/SiteFlow.test.mjs` from the repository root.
+To verify both replays, the five spending links, merchant balances and fee calculations against the recorded data in [site/index.html](../site/index.html), run `node --test Kompaktor.Tests/SiteFlow.test.mjs` from the repository root.
 
 The NBullet pin is [`e779b42`](https://github.com/Kukks/NBullet/commit/e779b42d266719965a28d78c050e4b891079b5f3). Its .NET 8 suite retained all 75 baseline test cases and added 84 for P-521 and four for compatibility. All 163 passed locally and [on Linux](https://github.com/Kukks/NBullet/actions/runs/52727815706). That CI run used a follow-up commit with only workflow and README changes.
 
-The Windows x64 native executable passed all ten serialization and transport checks. Publishing still reported IL2104 warnings from NBitcoin and Newtonsoft.Json. The smoke tests exercise selected paths. They cannot establish that every dependency supports trimming. Electrum was exercised with a local protocol simulator. The payment and mixing runs used regtest only.
+The Windows x64 native executable passed all ten serialization and transport checks. Publishing reported IL2104 warnings from NBitcoin and Newtonsoft.Json and IL4000 on the Electrum reflection feature guard. A fully trimmed loopback client also reported IL4000. It handled the standard requests and a custom parameter supplied as a `JsonElement`. For custom objects, pass `JsonElement` when JSON reflection is disabled. The smoke tests exercise selected paths. They cannot establish that every dependency supports trimming. Electrum was exercised with a local protocol simulator. The payment and mixing runs used regtest only.

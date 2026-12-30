@@ -512,8 +512,10 @@
                             </div>
                         </div>
                         <div class="flow-viewport">
-                            <canvas id="flowCanvas" aria-hidden="true"></canvas>
-                            <div class="flow-gauge"><strong id="flowValue">—</strong><span id="flowUnit">Anon set</span></div>
+                            <div class="flow-screen">
+                                <canvas id="flowCanvas" aria-hidden="true"></canvas>
+                                <div class="flow-gauge"><strong id="flowValue">—</strong><span id="flowUnit">Anon set</span></div>
+                            </div>
                         </div>
                         <div class="flow-caption">
                             <div class="flow-context">
@@ -697,7 +699,7 @@
                         </div>
                         <details class="pay-options">
                             <summary>Timing and retries</summary>
-                            <label class="check-line" id="payFallback" hidden><input id="payUrgent" type="checkbox" disabled> Allow a standard output if the recipient is offline</label>
+                            <label class="check-line" id="payFallback" hidden><input id="payUrgent" type="checkbox" disabled> Allow a standard output if the recipient doesn’t respond in time</label>
                             <label class="check-line"><input type="checkbox" id="payScheduleToggle" onchange="byId('payScheduleAt').style.display = this.checked ? '' : 'none'; byId('payScheduleAt').required = this.checked"> Schedule for later</label>
                             <input id="payScheduleAt" type="datetime-local" aria-label="Schedule payment at" style="display:none">
                             <div class="payment-fields">
