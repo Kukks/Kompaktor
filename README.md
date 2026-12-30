@@ -1,20 +1,22 @@
 # Kompaktor
 
-[![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/Kukks/Kompaktor)
+[Explore a recorded round](https://kukks.github.io/Kompaktor/) · [Run locally](#getting-started) · [Validation notes](docs/validation.md)
 
-A Bitcoin privacy protocol implementing collaborative transactions (coinjoins) using the [WabiSabi](https://eprint.iacr.org/2021/206) anonymous credential system. Kompaktor enables multiple participants to construct a joint transaction where inputs and outputs cannot be linked, providing strong on-chain privacy without trusted third parties.
+Kompaktor is an experimental Bitcoin wallet and CoinJoin coordinator. Wallets use [WabiSabi](https://eprint.iacr.org/2021/206) credentials to register outputs, combine coins and make payments in a shared transaction. Try it with disposable coins on regtest.
+
+This branch uses [NBullet at `e779b42`](https://github.com/Kukks/NBullet/tree/e779b42d266719965a28d78c050e4b891079b5f3) through NWabiSabi for Bulletproofs++ range proofs. Kompaktor uses secp256k1. NBullet also offers P-521 as a separate library adapter.
 
 ## How It Works
 
-Kompaktor uses WabiSabi's keyed-verification anonymous credentials to break the link between inputs and outputs in a collaborative transaction. The protocol proceeds through four phases:
+Kompaktor uses WabiSabi's keyed-verification anonymous credentials so wallets can register outputs separately from inputs. Transaction amounts, timing and wallet behavior still matter for privacy. The round proceeds through four phases.
 
 ```
 InputRegistration → OutputRegistration → Signing → Broadcasting
 ```
 
-1. **Input Registration** — Participants register their UTXOs with the coordinator, proving ownership via BIP-322 signatures. The coordinator issues anonymous credentials representing the input value. A randomized pre-registration delay (0-3s) prevents timing-based client fingerprinting.
+1. **Input Registration** — Participants register their UTXOs with the coordinator, proving ownership via BIP-322 signatures. The coordinator issues anonymous credentials representing the input value.
 
-2. **Output Registration** — Participants use their anonymous credentials (reissued through a binary merge tree for O(n log n) efficiency) to register outputs. The coordinator cannot link which outputs belong to which inputs because the credentials are unlinkable.
+2. **Output Registration** — Participants use their anonymous credentials to register outputs. Interactive payments can transfer credential value between participants before they register outputs.
 
 3. **Signing** — Each participant signs the jointly constructed transaction. Before signing, clients verify fee transparency (detecting coordinator surplus extraction) and optionally verify other participants' UTXOs via full-node lookups. A "ready to sign" mechanism ensures all participants have completed output registration before signing begins.
 
@@ -22,7 +24,7 @@ InputRegistration → OutputRegistration → Signing → Broadcasting
 
 ### Interactive Payments
 
-Kompaktor supports **interactive payments** within coinjoin rounds — a sender can pay a receiver during the round itself, with the payment hidden among all other coinjoin outputs. This is coordinated through a 6-message protocol (P1-P6) between sender and receiver behavior traits, where the sender transfers credential value to the receiver who registers the payment output.
+With a Kompaktor payment link, sender and receiver participate in the same round. The sender transfers credential value to the receiver in a six-message exchange (P1–P6). The receiver can use it in the round. For a plain Bitcoin address, queue a standard CoinJoin payment. See [Queueing payments](#queueing-payments).
 
 ### Security & Privacy Hardening
 
@@ -46,6 +48,10 @@ Kompaktor includes multiple layers of defense against malicious coordinators and
 | **NativeAOT compatibility** | Full ahead-of-time compilation support for deployment without .NET runtime |
 
 ### Credential System
+
+The client and coordinator use the pinned NWabiSabi and NBullet sources under `lib/`. With `Kompaktor:UseBulletproofs` enabled, HTTP credential requests carry the serialized proofs in `BulletproofRangeProofs`. Upgrade both peers together. Older HTTP clients omit that field. Set `Kompaktor:UseBulletproofs` to `false` on the coordinator to create rounds using the legacy proof format.
+
+Kompaktor uses NBullet's secp256k1 adapter. NBullet also offers P-521 in its Bouncy Castle adapter for independent applications. Bitcoin keys, commitments and Kompaktor credentials remain on secp256k1.
 
 WabiSabi credentials use a 2-in-2-out issuance model: each reissuance takes exactly 2 credential inputs and produces exactly 2 credential outputs. The `DependencyGraph2` preprocessor builds a binary merge tree to efficiently combine credentials from multiple inputs down to the exact output denominations needed, achieving O(n log n) reissuance operations.
 
@@ -106,7 +112,7 @@ Kompaktor.sln
 │   ├── DashboardEventBus.cs           # SSE broadcast bus for real-time dashboard updates
 │   ├── MixingManager.cs               # Auto-mixing lifecycle with Tor stream isolation, configurable coordinator URL, and active outpoint tracking
 │   ├── WalletSyncBackgroundService.cs # Background UTXO sync + real-time blockchain monitoring
-│   └── wwwroot/index.html             # Tab-based responsive dashboard (Overview, Send/Receive, Payments, UTXOs, CoinJoins, Settings) with dark/light theme, SSE with exponential backoff, tab badges, score breakdown tooltips, mixing activity feed with actionable failure guidance, coin control, auto-mixing with Tor, QR receive, fee estimation, full send, PSBT, event log, blockchain info, wallet export, privacy meter, payment queue with sortable columns/search/retry tracking, coordinator connection health indicator, address pool health monitoring, and keyboard navigation
+│   └── wwwroot/                       # Wallet dashboard, styles and artwork
 └── Kompaktor.Tests/        # Integration tests against regtest bitcoind
 ```
 
@@ -139,7 +145,7 @@ Pluggable client behaviors that compose to define what a participant does in a r
 
 ### `IBlockchainBackend`
 
-Abstraction over blockchain data access that replaces the hard `RPCClient` dependency. Two implementations: `BitcoinCoreBackend` (wraps NBitcoin's `RPCClient`) and `ElectrumBackend` (Stratum JSON-RPC over TCP/SSL). The coordinator, wallet, and all tests use this interface — swapping backends requires no code changes.
+The coordinator can check individual outpoints with Bitcoin Core on any supported network. The wallet needs an address index on mainnet and testnet. Use `ElectrumBackend` or `MultiServerBackend` there. On regtest, `BitcoinCoreBackend` can also find wallet coins directly. See [wallet sync](#wallet-sync) for configuration.
 
 ### `KompaktorHdWallet`
 
@@ -179,7 +185,41 @@ Network identity isolation abstraction. `TorCircuitFactory` routes each identity
 
 ### `Kompaktor.Web`
 
-Combined coordinator and wallet dashboard in a single ASP.NET Core process. Runs the full coordinator (round management, scheduling) alongside wallet management and dashboard APIs. The dashboard uses **tab-based navigation** (Overview, Send & Receive, Payments, UTXOs, CoinJoins, Settings) with URL hash routing and keyboard shortcuts (1-6 tabs, arrow keys prev/next, R=refresh, T=theme, Esc=close panels). Features include: **dark/light theme toggle** with localStorage persistence, wallet creation with mnemonic backup display, wallet restore from BIP-39 mnemonic, mnemonic export for backup, **wallet data export** (labels, address book, coinjoin history as JSON), **receive address with QR code** (BIP-21 URI, P2TR preferred), privacy summary with anonymity scoring, scored UTXOs with **privacy score tooltips** showing penalty breakdown (amount indistinguishability, cluster privacy, address reuse) and **interactive score breakdown panel** in UTXO detail view, **active mixing indicators**, coin control (freeze/unfreeze, labels, batch operations), **full send flow** with transaction preview, passphrase-authenticated signing, and blockchain broadcast, **PSBT export/import** for hardware wallet signing, **fee estimation** with clickable presets for 1/3/6/25 block confirmation targets, **block explorer links** (network-aware, links to mempool.space on mainnet/testnet), **privacy recommendations** engine with actionable guidance for unmixed coins, value concentration, **address reuse detection**, and **cluster-linked coin warnings**, **interactive payments tab** with send/receive forms, BIP21+kompaktor URI parsing, QR code generation for receive invoices, payment queue with retry count tracking, proof verification badges, expiry countdown, CSV export for accounting, payment completion browser notifications, and payment volume/success rate statistics on overview, coinjoin history with credential flow analysis, coordinator stats with round fill rates and demand metrics, transaction history, **real-time SSE (Server-Sent Events) push updates** with **exponential backoff reconnection** (2s→30s cap with jitter) and **tab notification badges** (pulsing dot on tabs with new events) for utxos, wallet, rounds, mixing, and payments events, **persistent event log** in Settings tab for session audit, **auto-mixing** with configurable coordinator URL, **Tor SOCKS proxy** for stream-isolated mixing, **live mixing activity feed** showing phase transitions and round completions in real time, **privacy health meter** showing 5-tier UTXO distribution, **address book** for saved payment destinations with datalist auto-suggest in payment forms, **manual resync trigger** for immediate wallet sync, **blockchain connection status** with block height display, **toast notifications** for real-time events, and **mobile-responsive layout** with 768px/480px breakpoints. The SSE event bus broadcasts state changes from coin control, wallet, round lifecycle, and payment operations, with automatic fallback to 10-second polling when the SSE connection drops. Supports both Bitcoin Core RPC and Electrum backends via configuration.
+The web host runs the coordinator and wallet together. The dashboard has six views and switches between a top navigation bar and a bottom bar on narrow screens.
+
+- **Wallet** shows pending and confirmed balances, auto-mix and transaction history. The signed net amount counts the wallet's outputs minus its inputs, including fees. Select **Details** for the full transaction ID and the inputs and outputs belonging to this wallet.
+- **Transfer** creates receive addresses, QR codes and payment links. Review the recipient, amount, fee and selected coins before signing or exporting a PSBT.
+- **Payments** queues standard CoinJoin outputs or interactive requests, previews batches and tracks payment status.
+- **Coins** shows privacy scores and coin controls. You can label, freeze or select individual coins.
+- **CoinJoins** shows active rounds, completed rounds and mixing progress.
+- **Settings** groups wallet sync, recovery, mixing and other tools.
+
+Server-sent events update the dashboard. If the event stream drops, polling keeps the views current while the browser reconnects.
+
+#### Reading the flow
+
+The animation uses the wallet’s own records and current round status. Drag to stir it, pause it or expand it. Motion follows the device’s reduced-motion preference. The readings keep updating while the animation is paused.
+
+| View | What it measures |
+|---|---|
+| Coins | Each coin’s value contributes to the current. Color indicates the estimated raw anonymity set. Use the arrows to inspect a coin. A score does not establish how many independent people participated. |
+| Mixing | Inputs, outputs, signatures and volume for your active round, an active local round or your last completed round. The center shows the largest group of equal-value outputs. |
+| Activity | All outputs of completed rounds you participated in, grouped into 24 rolling hourly intervals. Throughput covers the last 60 minutes. |
+| Cut-through | For each completed transaction, take the smaller of this wallet’s incoming and outgoing interactive payment totals. Add those amounts across rounds. This estimates value passed through without tracing individual sats. |
+| Consolidation | Count the reduction in wallet-owned coins in each round with fewer outputs than inputs. Multiple registrations combined into one output count as one coin. |
+
+For example, receiving 125,000 sats and sending 70,000 sats in the same round contributes 70,000 sats to cut-through. If those payments complete in different rounds, they contribute zero.
+
+#### Queueing payments
+
+- A Bitcoin address or ordinary Bitcoin payment URI creates a **standard CoinJoin payment**. The recipient can be offline.
+- **Request a payment** generates a one-time Kompaktor link and QR code. Paste the link into **Send in a round** for an interactive payment. The link supplies the amount and the recipient’s public key. Both wallets must join the same round. The sender can explicitly allow a standard output if the recipient is unavailable.
+- Queued payments are processed while auto-mix runs. **Consolidator** leaves them waiting. In **Settings → Mixing**, save the **Payments** profile and start or restart auto-mix. The legacy `selfSendDelaySeconds` setting has no effect on change timing.
+- **Queue several payments** accepts one link or one `address,amount_sats,optional label` per line. Review the mode and amount of each row. A rejected batch leaves the queue unchanged.
+
+For `POST /api/payments/send` and each item in `POST /api/payments/batch-send`, `interactive` defaults to `false`. Set it to `true` only with the recipient’s 64-character hexadecimal `kompaktorPubKey` from the link’s `kompaktor` parameter. Existing queue entries retain their original modes and keys.
+
+**Upgrading an older wallet** — Older interactive links could include the private request key. Discard those links and create fresh requests. Check the original payment status before arranging a replacement to avoid paying twice.
 
 ### Error Handling
 
@@ -200,7 +240,7 @@ Combined coordinator and wallet dashboard in a single ASP.NET Core process. Runs
 | `MinOutputAmount` / `MaxOutputAmount` | 10,000 sats / 100 BTC | Output value bounds |
 | `MaxCredentialValue` | ~43 BTC | Maximum WabiSabi credential value |
 | `CredentialCount` | 2 | Credentials per issuance step (k in WabiSabi paper) |
-| `UseBulletproofs` | true | Use Bulletproofs++ for range proofs (O(log n) vs O(n), 39% faster at scale) |
+| `UseBulletproofs` | true | Use NWabiSabi’s Bulletproofs++ implementation with NBullet for range proofs |
 | `AllowP2wpkh` / `AllowP2tr` | true | Allowed input/output script types |
 | `InputRegistrationSoftTimeout` | null | Optional early transition when minimum inputs met |
 | `CoordinatorSigningKeyHex` | null | Persistent BIP-340 signing key for transcript signatures |
@@ -372,31 +412,43 @@ await client.PhasesTask;
 ### 1. Clone and Build
 
 ```bash
-git clone <repo-url>
+git clone --branch feat/nbullet-p521-ui --recurse-submodules https://github.com/Kukks/Kompaktor.git
 cd Kompaktor
-dotnet restore
-dotnet build
+dotnet build Kompaktor.sln
 ```
+
+For an existing checkout of this branch, run `git submodule update --init --recursive` before building. Use the recorded commits. Adding `--remote` follows the upstream branches and can select a different NBullet version.
 
 ### 2. Start Regtest Bitcoin Node
 
+Run the test project’s Compose file from the repository root. It binds Bitcoin Core RPC to `127.0.0.1:53782`. If your local regtest node already uses that port and matches the project configuration, keep it running and skip this step.
+
 ```bash
-docker compose up -d
+docker compose -f Kompaktor.Tests/docker-compose.yml up -d bitcoind
+docker compose -f Kompaktor.Tests/docker-compose.yml exec bitcoind bitcoin-cli -datadir=/data -regtest -rpcport=43782 -rpcwait getblockchaininfo
 ```
 
-This starts a `bitcoind` regtest node on port 53782 with RPC credentials `ceiwHEbqWI83:DwubwWsoo3`.
+Check that `chain` is `regtest`. The tests use Core’s unnamed wallet for mining. For a fresh node with no wallet, create it once. Core can then reload it on startup.
+
+```bash
+docker compose -f Kompaktor.Tests/docker-compose.yml exec bitcoind bitcoin-cli -datadir=/data -regtest -rpcport=43782 -named createwallet wallet_name= load_on_startup=true
+```
+
+Keep these development RPC settings on an isolated machine. Use only disposable test wallets.
 
 ### 3. Run Tests
 
 ```bash
-dotnet test
+dotnet test Kompaktor.Tests/Kompaktor.Tests.csproj -c Release
 ```
 
-The test suite includes 410+ tests covering:
+The suite covers
 - Round lifecycle (input registration, output registration, signing, broadcasting)
 - Multi-participant coinjoins (up to 100 participants)
 - Interactive payments between participants during rounds
-- Interactive payments at scale (200 senders)
+- Interactive payments at scale, including batched receivers
+- HTTP and WebSocket rounds in both proof modes, checked against regtest
+- Wallet sync for pending receipts, confirmations and spends
 - Credential reissuance via DependencyGraph2
 - Edge cases (double registration, wrong phase, insufficient funds)
 - Equivocation detection across round parameter fields and credential issuers
@@ -457,26 +509,46 @@ The server starts on the default ASP.NET Core port and creates an initial round 
 }
 ```
 
-### 5. Run the Dashboard (Coordinator + Wallet)
+### 5. Run the dashboard locally
+
+From the repository root, with the regtest node running, start the web host on loopback.
 
 ```bash
-cd Kompaktor.Web
-dotnet run
+dotnet run --project Kompaktor.Web --no-launch-profile -- --urls http://127.0.0.1:58794 --Bitcoin:Network regtest --Wallet:Path ./regtest.db --Kompaktor:MinInputCount 2 --Kompaktor:InputRegistrationSoftTimeout 00:00:08
 ```
 
-This starts a combined coordinator and wallet dashboard. The web UI at the root URL shows wallet balance, anonymity-scored UTXOs, active rounds, and coinjoin history. The dashboard uses **Server-Sent Events** for real-time updates — state changes push instantly without polling. Use the **Auto-Mix toggle** to start continuous coinjoin participation directly from the UI (requires wallet passphrase). Payment APIs: `POST /api/payments/send` (create outbound), `POST /api/payments/receive` (create inbound with BIP21 URI), `GET /api/payments` (list all), `GET /api/payments/{id}/status` (individual status), `GET /api/payments/stats` (aggregate metrics), `GET /api/payments/{id}/qr` (SVG QR code), `GET /api/payments/export` (CSV), `DELETE /api/payments/{id}` (cancel). The `/api/dashboard/credential-flows/{roundId}` endpoint exposes per-payment credential flow analysis. Supports Electrum as an alternative backend:
+Open [the local dashboard](http://127.0.0.1:58794) and check the **RegTest** network label before creating a disposable wallet. Use a separate database path for each network. Keep the dashboard on a trusted local machine.
 
-```json
-{
-  "Electrum": {
-    "Host": "127.0.0.1",
-    "Port": 50001,
-    "UseSsl": false
-  }
-}
+1. Create a wallet and verify its recovery words. Never reuse a funded wallet or its backup for testing.
+2. Select **Receive**, copy a regtest address and fund it from a regtest miner. Mine a block to confirm the deposit. **Settings → Resync Now** requests an immediate refresh.
+3. For an ordinary payment, select **Send**, enter a regtest destination or paste a payment link, then review the amount and fee before signing.
+4. For a local round, provide at least two eligible confirmed coins and select **Set up auto-mix**. Follow the round in **CoinJoins** and stop auto-mix when finished. Two coins from one wallet exercise the round without demonstrating privacy between independent users.
+5. For interactive regtest payments, run separate wallets with distinct database paths and loopback ports. Use the same coordinator URL and the **Payments** profile on each wallet. See [Queueing payments](#queueing-payments).
+
+### Wallet sync
+
+| Configuration | Wallet | Coordinator |
+|---|---|---|
+| Regtest with Core | Scans the regtest UTXO set once per refresh and checks the mempool | Core |
+| Mainnet or testnet with Core alone | Shows Electrum setup instructions. Wallet sync and auto-mix are unavailable. | Core |
+| Electrum alone | Electrum subscriptions and periodic refresh | Electrum |
+| Electrum and an explicit `Bitcoin:RpcUri` | Electrum subscriptions and periodic refresh | Core |
+
+The dashboard refreshes wallet data on startup, at one-minute intervals and on request. Only regtest uses Core's full UTXO scan. `GET /api/wallet/sync-status` reports the last successful sync, current mode, any error and whether Electrum setup is required.
+
+For example, set these environment variables for a testnet Electrum server. Replace the example hostname and port with your server's TLS endpoint. To keep the coordinator on Core, also supply `Bitcoin__RpcUri`, `Bitcoin__RpcUser` and `Bitcoin__RpcPassword` for the same network through your local configuration.
+
+```text
+Bitcoin__Network=testnet
+Wallet__Path=./testnet.db
+Electrum__Host=electrum.example.com
+Electrum__Port=50002
+Electrum__UseSsl=true
 ```
 
-For split-server privacy routing (no single Electrum server sees all wallet addresses):
+Restart the host after changing the configuration. For mainnet, set `Bitcoin__Network=mainnet` and use mainnet backends and a dedicated wallet database.
+
+To distribute address lookups across multiple servers, configure the server list in `appsettings.json`.
 
 ```json
 {
@@ -494,18 +566,20 @@ For split-server privacy routing (no single Electrum server sees all wallet addr
 
 | Package | Version | Purpose |
 |---------|---------|---------|
-| [WabiSabi](https://github.com/WabiSabiProject/WabiSabi) | 1.0.1.2 | Anonymous credential system |
+| [NWabiSabi](https://github.com/Kukks/NWabiSabi) | Pinned submodule | Anonymous credentials |
+| [NBullet](https://github.com/Kukks/NBullet) | Pinned submodule | Range proofs on secp256k1 |
 | [NBitcoin](https://github.com/MetacoSA/NBitcoin) | 7.0.46 | Bitcoin primitives, transaction construction, RPC |
-| [NBitcoin.Secp256k1](https://github.com/MetacoSA/NBitcoin) | 3.1.6 | Elliptic curve cryptography |
+| [NBitcoin.Secp256k1](https://github.com/MetacoSA/NBitcoin) | 3.2.0 | Elliptic curve cryptography |
 
 ## CI
 
-GitHub Actions CI runs on push/PR to `master`:
+GitHub Actions runs on pushes to `master`, `main` and `feat/**` and pull requests targeting `master` or `main`.
+
 - **Build** — `dotnet build --configuration Release`
 - **NativeAOT** — Verifies ahead-of-time compilation (`dotnet publish -r linux-x64`)
 - **Unit tests** — Tests filtered by `Category!=Integration`
 - **Integration tests** — Full suite against a regtest bitcoind service container
 
-## License
+## Project site
 
-See [LICENSE](LICENSE) for details.
+The [interactive replay](https://kukks.github.io/Kompaktor/) shows a recorded three-wallet regtest round. The static files in [site](site/) run locally by opening [index.html](site/index.html). The website has no wallet connection. See the [validation notes](docs/validation.md) for what the figures measure.
