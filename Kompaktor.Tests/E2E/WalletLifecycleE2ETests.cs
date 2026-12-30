@@ -3281,13 +3281,13 @@ public class WalletLifecycleE2ETests
     }
 
     /// <summary>
-    /// Stages a single confirmed UTXO on the fake backend against a fresh wallet
+    /// Stages a single UTXO on the fake backend against a fresh wallet
     /// receive address. Returns the DB-assigned utxoId once the wallet has
     /// observed it. `tag` must be unique per call within a test — it determines
     /// the fake txid so that two seeded UTXOs don't collide.
     /// </summary>
     private static async Task<int> SeedUtxoAsync(
-        KompaktorWebFactory factory, HttpClient client, long amountSat, byte tag)
+        KompaktorWebFactory factory, HttpClient client, long amountSat, byte tag, int confirmations = 1)
     {
         var receive = await client.GetFromJsonAsync<JsonElement>("/api/wallet/receive-address");
         var scriptHex = receive.GetProperty("scriptHex").GetString()!;
@@ -3301,9 +3301,15 @@ public class WalletLifecycleE2ETests
         var outPoint = new OutPoint(txId, 0);
         var txOut = new TxOut(Money.Satoshis(amountSat), script);
 
-        factory.Blockchain.StageUtxo(new UtxoInfo(outPoint, txOut, Confirmations: 1, IsCoinBase: false));
+        factory.Blockchain.StageUtxo(new UtxoInfo(outPoint, txOut, confirmations, IsCoinBase: false));
         factory.Blockchain.RaiseAddressNotification(script, txId, factory.Blockchain.BlockHeight);
         await client.PostAsync("/api/wallet/resync", null);
+
+        if (confirmations == 0)
+        {
+            var detail = await WaitForTxDetailAsync(client, txId.ToString());
+            return Assert.Single(detail.GetProperty("receivedOutputs").EnumerateArray()).GetProperty("id").GetInt32();
+        }
 
         // Wait for the UTXO to show up in the dashboard feed, then return its id.
         var deadline = DateTimeOffset.UtcNow.AddSeconds(15);
@@ -7182,10 +7188,6 @@ public class WalletLifecycleE2ETests
     [Fact]
     public async Task CoinAgeReport_buckets_reflect_confirmation_thresholds()
     {
-        // Inject three synthetic UTXOs at heights chosen to land one per
-        // target bucket under the CURRENT chain tip: fresh (3 confs), recent
-        // (50 confs), stale (2000 confs). We read the tip first and compute
-        // backwards so the test is robust to whatever regtest is at.
         await using var factory = new KompaktorWebFactory();
         using var client = factory.CreateClient();
         await client.PostAsJsonAsync("/api/wallet/create", new { Passphrase = "pw" });
@@ -7194,36 +7196,9 @@ public class WalletLifecycleE2ETests
         var tip = info.GetProperty("blockHeight").GetInt32();
         Assert.True(tip >= 2000, $"Regtest tip {tip} too low to seed a 'stale' (>=1008 conf) UTXO");
 
-        int addrId;
-        byte[] scriptPubKey;
-        using (var scope = factory.Services.CreateScope())
-        {
-            var db = scope.ServiceProvider.GetRequiredService<WalletDbContext>();
-            var addr = await db.Addresses.Include(a => a.Account)
-                .OrderBy(a => a.Id).FirstAsync();
-            addrId = addr.Id;
-            scriptPubKey = addr.ScriptPubKey;
-
-            db.Utxos.Add(new UtxoEntity
-            {
-                TxId = "f1" + new string('0', 62), OutputIndex = 0,
-                AddressId = addrId, AmountSat = 10_000,
-                ScriptPubKey = scriptPubKey, ConfirmedHeight = tip - 2   // 3 confs → fresh
-            });
-            db.Utxos.Add(new UtxoEntity
-            {
-                TxId = "f2" + new string('0', 62), OutputIndex = 0,
-                AddressId = addrId, AmountSat = 20_000,
-                ScriptPubKey = scriptPubKey, ConfirmedHeight = tip - 49  // 50 confs → recent
-            });
-            db.Utxos.Add(new UtxoEntity
-            {
-                TxId = "f3" + new string('0', 62), OutputIndex = 0,
-                AddressId = addrId, AmountSat = 30_000,
-                ScriptPubKey = scriptPubKey, ConfirmedHeight = tip - 1999 // 2000 confs → stale
-            });
-            await db.SaveChangesAsync();
-        }
+        await SeedUtxoAsync(factory, client, 10_000, 0xF1, confirmations: 3);
+        await SeedUtxoAsync(factory, client, 20_000, 0xF2, confirmations: 50);
+        await SeedUtxoAsync(factory, client, 30_000, 0xF3, confirmations: 2000);
 
         var body = await client.GetFromJsonAsync<JsonElement>("/api/wallet/coin-age-report");
         Assert.Equal(3, body.GetProperty("totalUtxos").GetInt32());
@@ -7254,27 +7229,8 @@ public class WalletLifecycleE2ETests
         using var client = factory.CreateClient();
         await client.PostAsJsonAsync("/api/wallet/create", new { Passphrase = "pw" });
 
-        var info = await client.GetFromJsonAsync<JsonElement>("/api/blockchain/info");
-        var tip = info.GetProperty("blockHeight").GetInt32();
-
-        using (var scope = factory.Services.CreateScope())
-        {
-            var db = scope.ServiceProvider.GetRequiredService<WalletDbContext>();
-            var addr = await db.Addresses.OrderBy(a => a.Id).FirstAsync();
-            db.Utxos.Add(new UtxoEntity
-            {
-                TxId = "c1" + new string('0', 62), OutputIndex = 0,
-                AddressId = addr.Id, AmountSat = 50_000,
-                ScriptPubKey = addr.ScriptPubKey, ConfirmedHeight = tip - 99  // 100 confs → recent
-            });
-            db.Utxos.Add(new UtxoEntity
-            {
-                TxId = "c2" + new string('0', 62), OutputIndex = 0,
-                AddressId = addr.Id, AmountSat = 25_000,
-                ScriptPubKey = addr.ScriptPubKey, ConfirmedHeight = null    // unconfirmed
-            });
-            await db.SaveChangesAsync();
-        }
+        await SeedUtxoAsync(factory, client, 50_000, 0xC1, confirmations: 100);
+        await SeedUtxoAsync(factory, client, 25_000, 0xC2, confirmations: 0);
 
         var body = await client.GetFromJsonAsync<JsonElement>("/api/wallet/coin-age-report");
         var buckets = body.GetProperty("buckets").EnumerateArray()
