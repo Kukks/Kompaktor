@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import settlement from '../site/settlement.js';
+import calculator from '../site/settlement.js';
+
+const { settlement, businessRound, vbytes } = calculator;
 
 const html = readFileSync(new URL('../site/index.html', import.meta.url), 'utf8');
 const dataset = id => JSON.parse(html.split(`<script type="application/json" id="${id}">`)[1].split('</script>')[0]);
@@ -74,18 +76,62 @@ test('each alternative rounds up per transaction and uses the same merchant invo
     }
 });
 
-test('the offline example quotes the measured 12-merchant round against ordinary batches', () => {
-    const run = settlement(market, 12);
-    const { batched, joined } = run.costs;
-    const saved = batched.size - joined.size;
+test('exchange and processor scenarios count all customer change and final payouts', () => {
+    for (const [kind, n, receipts, payouts, wallets, batch, joined, allBatch, allJoined] of [
+        ['exchange', 50, 50, 40, 1, 4682, 1350, 11732, 6300],
+        ['exchange', 100, 100, 80, 1, 9322, 2590, 23422, 12490],
+        ['exchange', 250, 250, 200, 1, 23242, 6312, 58492, 31062],
+        ['exchange', 500, 500, 400, 1, 46446, 12514, 116946, 62014],
+        ['processor', 1, 20, 2, 1, 1464, 172, 4284, 2152],
+        ['processor', 10, 200, 20, 10, 14640, 1621, 42840, 21421],
+        ['processor', 20, 400, 40, 20, 29280, 3235, 85680, 42835],
+        ['processor', 40, 800, 80, 40, 58560, 6455, 171360, 85655]
+    ]) {
+        const { business, total, received, paid, passed } = businessRound(kind, n);
+        assert.deepEqual(business.batch, { tx: wallets, inputs: receipts, outputs: payouts + wallets, size: batch });
+        assert.deepEqual(business.joined, { tx: 1, inputs: wallets, outputs: payouts + wallets, size: joined });
+        assert.deepEqual(total.batch, {
+            tx: receipts + wallets, inputs: receipts * 2, outputs: receipts * 2 + payouts + wallets, size: allBatch
+        });
+        assert.deepEqual(total.joined, {
+            tx: 1, inputs: receipts + wallets, outputs: receipts + payouts + wallets, size: allJoined
+        });
+        assert.equal(allJoined - joined, 99 * receipts);
+        assert.equal(allBatch - batch, 141 * receipts);
+        assert.equal(received, receipts * (kind === 'exchange' ? 1000000 : 100000));
+        assert.equal(paid, payouts * (kind === 'exchange' ? 1125000 : 850000));
+        assert.equal(passed, Math.min(received, paid));
+        assert.ok(received - paid > 100 * batch);
+        assert.ok(allJoined <= 100000);
+    }
+});
+
+test('both Bitcoin count fields expand past 252 and sizes round up per transaction', () => {
+    assert.equal(vbytes(252, 252), 24959);
+    assert.equal(vbytes(253, 252), 25029);
+    assert.equal(vbytes(252, 253), 24992);
+    assert.equal(vbytes(253, 253), 25062);
+    assert.throws(() => businessRound('processor', 500), RangeError);
+    assert.throws(() => businessRound('exchange', -1), RangeError);
+    assert.throws(() => businessRound('unknown', 50), RangeError);
+});
+
+test('the offline page shows one exchange funding customer withdrawals from deposits', () => {
+    const { business, received, paid } = businessRound('exchange', 500);
+    const saved = business.batch.size - business.joined.size;
     const number = n => n.toLocaleString('en-US');
     const check = (id, value) => assert.ok(html.includes(`id="${id}">${value}<`), id);
-    check('orders', run.payments);
-    check('through-share', (100 * run.matched / run.gross).toFixed(1) + '%');
-    check('percent', (100 * saved / batched.size).toFixed(1) + '%');
+    check('orders', '500 deposits.');
+    check('payouts', '400 withdrawals.');
+    check('received', number(received / 1e8) + ' BTC');
+    check('paid', number(paid / 1e8) + ' BTC');
+    check('intermediate', '0');
+    check('percent', (100 * saved / business.batch.size).toFixed(1) + '%');
     check('saving', number(10 * saved) + ' sats');
-    const merchant = run.merchants[0];
-    check('received', number(merchant.income) + ' sats');
-    check('paid', number(merchant.paid) + ' sats');
-    check('passed', number(merchant.matched));
+    for (const [method, cost] of Object.entries(business)) {
+        const row = html.split(`class="cost-row ${method}"`)[1].split('class="weight-track"')[0];
+        assert.ok(row.includes(`>${number(cost.tx)}<`));
+        assert.ok(row.includes(`>${number(cost.size)} vB<`));
+        assert.ok(row.includes(`>${number(cost.size * 10)} sats<`));
+    }
 });

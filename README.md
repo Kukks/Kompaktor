@@ -1,6 +1,6 @@
 # Kompaktor
 
-[Explore three CoinJoins](https://kukks.github.io/Kompaktor/) · [Compare merchant fees](https://kukks.github.io/Kompaktor/#round) · [Run locally](#getting-started) · [Validation notes](docs/validation.md)
+[CoinJoin in motion](https://kukks.github.io/Kompaktor/) · [Compare business fees](https://kukks.github.io/Kompaktor/#round) · [Run locally](#getting-started) · [Validation notes](docs/validation.md)
 
 Kompaktor is an experimental Bitcoin wallet and CoinJoin coordinator. Wallets use [WabiSabi](https://eprint.iacr.org/2021/206) credentials to register outputs, combine coins and make payments in a shared transaction. Try it with disposable coins on regtest.
 
@@ -601,6 +601,8 @@ GitHub Actions runs on pushes to `master`, `main` and `feat/**` and pull request
 
 ## Project site
 
-Use the [round explorer](https://kukks.github.io/Kompaktor/#transaction) to step between three recorded CoinJoins. Five outputs became inputs in later rounds. A separate [merchant comparison](https://kukks.github.io/Kompaktor/#round) shows how 4, 6 or 12 businesses paid each other in a single transaction. Choose a fee rate and a batching strategy, then inspect each merchant’s [incoming and outgoing payments](https://kukks.github.io/Kompaktor/#clearing).
+Use the [round explorer](https://kukks.github.io/Kompaktor/#transaction) to step between three recorded CoinJoins. Five outputs became inputs in later rounds. The [business calculator](https://kukks.github.io/Kompaktor/#round) models customer deposits and withdrawals at an exchange, or customer payments and payouts across merchant wallets.
 
-Open [site/index.html](site/index.html) locally to use the same examples without connecting a wallet. The [validation notes](docs/validation.md#merchant-payments) explain the measured transactions, estimated alternatives and transport limits.
+Switch between usual batching and Kompaktor to see which intermediate coins disappear. Choose the business’s share of mining fees or total fees including customers. The largest exchange example models 500 deposits and 400 withdrawals. The processor example models 40 merchant wallets taking 800 payments and making 80 payouts.
+
+Open [site/index.html](site/index.html) locally to use the same examples without connecting a wallet. The [validation notes](docs/validation.md#business-fee-model) explain the measured transactions, estimated alternatives and transport limits.

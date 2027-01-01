@@ -4,23 +4,23 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="theme-color" content="#070e11">
-    <meta name="description" content="Explore 132 payments settled in one Bitcoin transaction. Compare block space and mining fees, then see how payment cut-through works for each merchant.">
+    <meta name="description" content="Clear deposits and withdrawals in one Bitcoin CoinJoin. Explore how private payments can cut the number of outputs an exchange needs.">
     <link rel="canonical" href="https://kukks.github.io/Kompaktor/">
     <meta property="og:type" content="website">
-    <meta property="og:title" content="Kompaktor · CoinJoin, in motion.">
-    <meta property="og:description" content="See how 12 merchants settled 132 invoices in one CoinJoin. Compare estimated fees with individual payments and batching.">
+    <meta property="og:title" content="Kompaktor · CoinJoin in motion">
+    <meta property="og:description" content="What if 500 customer deposits could fund 400 withdrawals in one Bitcoin transaction? Compare fees for exchanges and payment processors.">
     <meta property="og:url" content="https://kukks.github.io/Kompaktor/">
-    <meta property="og:image" content="https://kukks.github.io/Kompaktor/preview.png">
+    <meta property="og:image" content="https://kukks.github.io/Kompaktor/preview.png?v=3">
     <meta property="og:image:width" content="1200">
     <meta property="og:image:height" content="630">
-    <meta property="og:image:alt" content="Twelve merchants settled 132 invoices together. Merchant A received 744,000 sats and paid 675,000 in the same CoinJoin.">
+    <meta property="og:image:alt" content="CoinJoin in motion. An exchange could settle 500 deposits and 400 withdrawals in one Bitcoin transaction.">
     <meta name="twitter:card" content="summary_large_image">
-    <title>Kompaktor · Bitcoin CoinJoin wallet and coordinator</title>
+    <title>Kompaktor · CoinJoin in motion</title>
     <link rel="icon" href="./mark.svg" type="image/svg+xml">
-    <link rel="stylesheet" href="./site.css?v=2">
+    <link rel="stylesheet" href="./site.css?v=3">
     <script defer src="./site.js"></script>
     <script defer src="./current.js?v=2"></script>
-    <script defer src="./settlement.js"></script>
+    <script defer src="./settlement.js?v=3"></script>
     <script type="application/json" id="merchant-data">
         {
             "invoices": [
@@ -69,8 +69,8 @@
     <header class="wrap mast">
         <a class="brand" href="#top"><img src="./mark.svg" width="32" height="32" alt="">Kompaktor</a>
         <nav id="links" aria-label="Main">
-            <a href="#round">Savings</a>
-            <a href="#clearing">Cut-through</a>
+            <a href="#round">Cut-through</a>
+            <a href="#savings">Savings</a>
             <a href="#protocol">Protocol</a>
             <a href="#setup">Run locally</a>
         </nav>
@@ -81,11 +81,11 @@
         <section class="hero" aria-labelledby="headline">
             <div class="wrap hero-inner">
                 <div class="intro">
-                    <p class="overline"><span class="wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>Bitcoin wallet &amp; coordinator</p>
-                    <h1 id="headline">CoinJoin,<br><em>in motion.</em></h1>
-                    <p class="lead">Bring incoming and outgoing Bitcoin payments into the same CoinJoin.</p>
+                    <p class="overline"><span class="wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>Efficiency through privacy</p>
+                    <h1 id="headline">CoinJoin<br> <em>in motion.</em></h1>
+                    <p class="lead">An exchange could settle <strong>500 deposits and 400 withdrawals</strong> in one Bitcoin transaction, without creating 500 coins to spend later.</p>
                     <div class="actions">
-                        <a class="primary" href="#round">See savings <svg class="icon down" aria-hidden="true"><use href="#arrow"/></svg></a>
+                        <a class="primary" href="#round">Explore savings <svg class="icon down" aria-hidden="true"><use href="#arrow"/></svg></a>
                         <a class="secondary" href="#setup">Run locally <svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a>
                     </div>
                 </div>
@@ -119,134 +119,118 @@
             </div>
         </section>
         <section id="round" class="wrap block explorer savings" aria-labelledby="round-name">
+            <div class="cost-controls" id="clearing" hidden>
+                <div class="perspective" id="business" role="group" aria-label="Business">
+                    <button aria-pressed="true" value="exchange">Exchange</button>
+                    <button aria-pressed="false" value="processor">Payment processor</button>
+                </div>
+                <div class="volume-switch" id="scale" role="group" aria-labelledby="scale-label">
+                    <span id="scale-label">Deposits</span>
+                    <button aria-pressed="false">50</button>
+                    <button aria-pressed="false">100</button>
+                    <button aria-pressed="false">250</button>
+                    <button aria-pressed="true">500</button>
+                </div>
+            </div>
             <div class="section-head">
                 <div>
-                    <p class="overline">Merchant settlement · Test payments</p>
-                    <h2 id="round-name"><span id="orders">132</span> payments.<br><em>One transaction.</em></h2>
+                    <p class="overline" id="scenario">One exchange · One round</p>
+                    <h2 id="round-name"><span id="orders">500 deposits.</span><br><em id="payouts">400 withdrawals.</em></h2>
                 </div>
-                <p id="workload" aria-live="polite">Each merchant paid all 11 others once. A batch per merchant would create 144 outputs across 12 transactions. The test CoinJoin created 22 outputs.</p>
+                <p id="workload" aria-live="polite">Customers deposit 5 BTC while others withdraw 4.5 BTC. Private payment credentials let the exchange fund withdrawals before the CoinJoin closes.</p>
             </div>
-            <div class="cost-controls" hidden>
-                <div class="volume-switch" role="group" aria-label="Merchant count">
-                    <span>Merchants</span>
-                    <button aria-pressed="false" aria-label="4 merchants">4</button>
-                    <button aria-pressed="false" aria-label="6 merchants">6</button>
-                    <button aria-pressed="true" aria-label="12 merchants">12</button>
+            <div class="flow-controls" hidden>
+                <div class="perspective" id="method" role="group" aria-label="Settlement method">
+                    <button aria-pressed="false" value="batch">Usual batching</button>
+                    <button aria-pressed="true" value="joined">Kompaktor</button>
                 </div>
-                <label class="price">Fee rate
-                    <input type="range" min="1" max="100" step="1" value="10" id="rate">
-                    <output for="rate" id="rate-label">10 sat/vB</output>
-                </label>
+                <button class="circle" id="stream-motion" aria-label="Pause payment flow"><svg class="icon" aria-hidden="true"><use href="#pause"/></svg></button>
             </div>
-            <div class="comparison">
-                <div class="gain" aria-live="polite" aria-atomic="true">
-                    <strong id="percent">72.2%</strong>
-                    <p>less block space than <span id="vs">merchant batches</span></p>
-                    <p class="saved"><span id="saving">39,060 sats</span> in fee savings</p>
-                    <p id="difference">3,906 vB at 10 sat/vB</p>
+            <div class="flows">
+                <div class="flow-side">
+                    <p id="incoming">Customer deposits</p>
+                    <strong id="received">5 BTC</strong>
                 </div>
-                <fieldset class="costs">
-                    <legend class="sr">Choose a payment method to compare with Kompaktor</legend>
-                    <div class="chart-head" aria-hidden="true">
-                        <span>Compare with</span><span>Txs</span><span>Size</span><span>Est. fee</span>
-                    </div>
-                    <label class="cost-row single">
-                        <input type="radio" name="baseline" value="single" hidden>
-                        <span class="cost-name">Separate payments</span>
-                        <span class="tx-count">132</span>
-                        <span class="vbytes">18,612 vB</span>
-                        <span class="mining-cost">186,120 sats</span>
-                        <span class="weight-track" aria-hidden="true"><span style="width:100.000%"></span></span>
-                    </label>
-                    <label class="cost-row batched">
-                        <input type="radio" name="baseline" value="batched" checked hidden>
-                        <span class="cost-name">Merchant batches</span>
-                        <span class="tx-count">12</span>
-                        <span class="vbytes">5,412 vB</span>
-                        <span class="mining-cost">54,120 sats</span>
-                        <span class="weight-track" aria-hidden="true"><span style="width:29.078%"></span></span>
-                    </label>
-                    <label class="cost-row paired">
-                        <input type="radio" name="baseline" value="paired" hidden>
-                        <span class="cost-name">Paired batches</span>
-                        <span class="tx-count">6</span>
-                        <span class="vbytes">3,114 vB</span>
-                        <span class="mining-cost">31,140 sats</span>
-                        <span class="weight-track" aria-hidden="true"><span style="width:16.731%"></span></span>
-                    </label>
-                    <div class="cost-row joined">
-                        <svg class="icon" aria-hidden="true"><use href="#check"/></svg>
-                        <span class="cost-name">Kompaktor</span>
-                        <span class="tx-count">1</span>
-                        <span class="vbytes">1,506 vB</span>
-                        <span class="mining-cost">15,060 sats</span>
-                        <span class="weight-track" aria-hidden="true"><span style="width:8.092%"></span></span>
-                    </div>
-                </fieldset>
+                <div class="through-value">
+                    <strong id="intermediate">0</strong>
+                    <span id="coin-label">deposit coins to spend</span>
+                </div>
+                <div class="flow-side paid">
+                    <p id="outgoing">Withdrawals</p>
+                    <strong id="paid">4.5 BTC</strong>
+                </div>
+                <div class="payment-river" hidden>
+                    <canvas id="river" aria-hidden="true"></canvas>
+                    <div class="net-value"><strong id="net-amount">0.5 BTC</strong>retained before fees</div>
+                </div>
             </div>
-            <details class="math">
-                <summary>How we calculated the savings</summary>
-                <div>
-                    <p id="measurement">Bitcoin Core confirmed this test transaction with 12 inputs and 22 outputs. Its measured size was 1,506 vB and its actual fee was 3,020 test sats.</p>
-                    <p>The chart prices all four methods at your chosen fee rate. Each bar shows total block space in virtual bytes (vB). Each segment is a transaction. The first three rows are estimates for the same invoices.</p>
-                    <ul>
-                        <li><b>Separate payments</b> spend one input per invoice with a payment and a change output.</li>
-                        <li><b>Merchant batches</b> spend one coin per merchant to pay every other merchant and return change.</li>
-                        <li><b>Paired batches</b> let two merchants settle with each other, keep one balance output each and combine both payments to each outside recipient into one output.</li>
-                    </ul>
-                    <p>For native SegWit (P2WPKH), we follow <a href="https://payjoin.org/">Payjoin’s sizing example</a>. Add 10.5 vB per transaction, 68 per input and 31 per output, then round up each transaction. We modeled pairs of cooperating wallets without running a Payjoin client.</p>
-                    <p>Kompaktor uses measured transactions from three separate runs with local clients and test coins. Every merchant came online with one funded coin and accepted interactive payments. Ordinary addresses need payment outputs. Late responses, separate payouts and change can reduce savings.</p>
-                    <p>We repeated the 132 payments under load. Six replies arrived late, so the senders used standard outputs for those payments. That round used 38 outputs and 2,002 vB, still 63% less block space than 12 merchant batches. <a href="https://github.com/Kukks/Kompaktor/blob/master/docs/validation.md#merchant-payments">View the recorded results</a>.</p>
-                </div>
-            </details>
-            <div id="clearing" class="clearing">
-                <div class="section-head">
-                    <div>
-                        <p class="overline">Payment cut-through</p>
-                        <h2><span id="through-share">93.1%</span> passed <em>through.</em></h2>
+            <p class="balance" id="ledger" aria-live="polite"><strong id="through-share">90% cut-through.</strong> <span id="through-story">4.5 BTC goes straight to customers. The exchange keeps 0.5 BTC before fees.</span></p>
+
+            <div id="savings">
+                <div class="cost-controls" hidden>
+                    <div class="perspective" id="scope" role="group" aria-label="Whose mining fees to compare">
+                        <button aria-pressed="true" value="business">Exchange fees</button>
+                        <button aria-pressed="false" value="total">Total fees</button>
                     </div>
-                    <p id="through-total">Of the 8,070,000 sats merchants received, 7,510,000 matched outgoing payments in the same round.</p>
+                    <label class="price">Fee rate
+                        <input type="range" min="1" max="100" step="1" value="10" id="rate">
+                        <output for="rate" id="rate-label">10 sat/vB</output>
+                    </label>
                 </div>
-                <div class="merchant-nav" hidden>
-                    <button id="prev-shop" class="circle" aria-label="Previous merchant"><svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></button>
-                    <label class="merchant-choice"><span class="sr">Choose a merchant</span><select id="shop"></select></label>
-                    <button id="next-shop" class="circle" aria-label="Next merchant"><svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></button>
-                    <button class="circle" id="stream-motion" aria-label="Pause payment flow"><svg class="icon" aria-hidden="true"><use href="#pause"/></svg></button>
-                </div>
-                <div class="flows">
-                    <div class="flow-side received">
-                        <p id="incoming">11 received</p>
-                        <strong id="received">744,000 sats</strong>
+                <div class="comparison">
+                    <div class="gain" aria-live="polite" aria-atomic="true">
+                        <strong id="percent">73.1%</strong>
+                        <p id="vs">less in exchange mining fees</p>
+                        <p class="saved"><span id="saving">339,320 sats</span> saved</p>
+                        <p id="difference">33,932 vB at 10 sat/vB</p>
                     </div>
-                    <div class="flow-side paid">
-                        <p id="outgoing">11 paid</p>
-                        <strong id="paid">675,000 sats</strong>
-                    </div>
-                    <div class="payment-river">
-                        <canvas id="river" aria-hidden="true"></canvas>
-                        <ol id="receipts" aria-label="Incoming payments"></ol>
-                        <ol id="payouts" aria-label="Outgoing payments"></ol>
-                        <div class="net-value" hidden>
-                            <strong id="net-amount"></strong>
-                            <span id="net-way"></span>
+                    <div class="costs">
+                        <div class="chart-head" aria-hidden="true">
+                            <span>Method</span><span>Txs</span><span>Inputs</span><span>Size</span><span>Est. fee</span>
+                        </div>
+                        <div class="cost-row batch">
+                            <span class="cost-name">Usual batching</span>
+                            <span class="tx-count">1</span>
+                            <span class="input-count">500</span>
+                            <span class="vbytes">46,446 vB</span>
+                            <span class="mining-cost">464,460 sats</span>
+                            <span class="weight-track" aria-hidden="true"><span></span></span>
+                        </div>
+                        <div class="cost-row joined">
+                            <span class="cost-name">Kompaktor</span>
+                            <span class="tx-count">1</span>
+                            <span class="input-count" data-one>1</span>
+                            <span class="vbytes">12,514 vB</span>
+                            <span class="mining-cost">125,140 sats</span>
+                            <span class="weight-track" aria-hidden="true"><span style="width:26.94%"></span></span>
                         </div>
                     </div>
-                    <div class="through-value">
-                        <strong id="passed">675,000</strong>
-                        <span>sats passed through</span>
-                    </div>
-                    <p class="balance" id="ledger" aria-live="polite">Merchant A received 69,000 sats more than it paid. After its 200-sat share of the fee, its balance rose from 2,100,000 to 2,168,800 sats.</p>
                 </div>
-                <p class="method">We count the smaller of each merchant’s incoming and outgoing totals within the round. This estimates payment cut-through. It doesn’t trace individual sats. Coin consolidation is counted separately.</p>
+                <p class="method" id="footprint">The exchange signs one input instead of spending 500 individual coins. Recipients still get 400 outputs and each business wallet keeps one balance output.</p>
             </div>
+            <div class="pairs">
+                <h3>Why pairs fall short</h3>
+                <p>A Payjoin coordinates one sender and one receiver. Kompaktor brings many customers into the same CoinJoin. Each business can combine incoming payments and direct the value to its own payouts.</p>
+            </div>
+            <details class="math">
+                <summary>How the model works</summary>
+                <div>
+                    <p id="measurement">Each deposit averages 0.01 BTC and each withdrawal averages 0.01125 BTC. All 500 customers pay interactively. Each withdrawal gets its own Bitcoin output.</p>
+                    <p><b>Usual batching.</b> Each customer spends one coin and gets change. The business receives one coin per payment and spends them all in a payout batch with one change output per wallet.</p>
+                    <p><b>Kompaktor.</b> Each customer still spends a coin and gets change. Each business wallet contributes one coin and uses payment credentials to direct funds to payouts. Each wallet keeps one balance output.</p>
+                    <p><b>Fees.</b> Customers cover their own transactions or their input and change in the CoinJoin. The business covers the rest, including shared overhead. Total fees include both sides. We estimate native SegWit sizes at 68 vB per input and 31 vB per output plus transaction overhead.</p>
+                    <p>These are best-case examples. They assume everyone joins in time. Kompaktor defaults to 50 simultaneous payments per receiver. Extra coins, split balances and ordinary deposits change the savings. <a href="https://github.com/Kukks/Kompaktor/blob/master/docs/validation.md#business-fee-model">See the calculations</a>.</p>
+                </div>
+            </details>
         </section>
+
         <section class="wrap block explorer wallet-example" id="wallet" aria-labelledby="wallet-name">
             <div class="section-head">
                 <div>
                     <p class="overline">Inside the wallet</p>
                     <h2 id="wallet-name">Three <em>connected rounds.</em></h2>
                 </div>
-                <p>The animation at the top replays three smaller CoinJoins. Select a linked amount to move between rounds. Only the links between transactions identify the same coin.</p>
+                <p>Select a linked amount in the <a href="#transaction">round explorer</a> to follow a Bitcoin output into a later CoinJoin. Inside a round, the streams show amounts mixing together.</p>
             </div>
             <nav id="view-tabs" class="views" aria-label="Round views">
                 <a href="#mixing">Mixing</a>
@@ -314,8 +298,8 @@
         <section id="protocol" class="wrap block split" aria-labelledby="protocol-name">
             <div>
                 <p class="overline">Protocol</p>
-                <h2 id="protocol-name">How wallets<br><em>coordinate.</em></h2>
-                <p class="prose">A coordinator organizes the round. Each wallet chooses its coins, checks the proposed transaction and signs its own inputs.</p>
+                <h2 id="protocol-name">How a round<br><em>works.</em></h2>
+                <p class="prose">A coordinator organizes the CoinJoin. Each wallet keeps its keys, chooses its coins and checks the final transaction before signing.</p>
                 <a class="text-link" href="https://github.com/Kukks/Kompaktor/tree/master#how-it-works">Read the protocol notes <svg class="icon" aria-hidden="true"><use href="#out"/></svg></a>
             </div>
             <div class="phases">
@@ -325,11 +309,11 @@
                 </details>
                 <details>
                     <summary>Arrange payments</summary>
-                    <p>A plain Bitcoin address creates a standard CoinJoin payment. An interactive payment requires a Kompaktor link from the recipient, and both wallets must join the round.</p>
+                    <p>A Kompaktor link lets two wallets exchange credentials and signed receipts in the same round. A merchant can combine several receipts or redirect value to a payout. A plain Bitcoin address gets a standard CoinJoin output.</p>
                 </details>
                 <details>
                     <summary>Register outputs</summary>
-                    <p>Wallets redeem credentials for outputs. With Bulletproofs++ enabled, Kompaktor uses <a href="https://github.com/Kukks/NBullet/tree/e779b42d266719965a28d78c050e4b891079b5f3">NBullet</a> on Bitcoin’s secp256k1 curve for range proofs.</p>
+                    <p>Each recipient picks how many coins to take home and redeems the remaining credentials for outputs. With Bulletproofs++ enabled, Kompaktor uses <a href="https://github.com/Kukks/NBullet/tree/e779b42d266719965a28d78c050e4b891079b5f3">NBullet</a> on Bitcoin’s secp256k1 curve for range proofs.</p>
                 </details>
                 <details>
                     <summary>Sign and broadcast</summary>
@@ -367,7 +351,7 @@ cd Kompaktor</code><button type="button" data-copy aria-label="Copy commands to 
     </main>
     <footer class="wrap">
         <a class="brand" href="#top"><img src="./mark.svg" width="28" height="28" alt="">Kompaktor</a>
-        <a href="https://github.com/Kukks/Kompaktor/blob/master/docs/validation.md">Validation notes</a>
+        <a href="https://github.com/Kukks/Kompaktor/blob/master/docs/validation.md">Technical notes</a>
         <a href="https://github.com/Kukks/Kompaktor/tree/master">Source code</a>
         <a class="to-top" href="#top">Back to top <svg class="icon up" aria-hidden="true"><use href="#arrow"/></svg></a>
     </footer>
