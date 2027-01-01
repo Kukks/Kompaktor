@@ -7,30 +7,29 @@
         return Math.ceil(overhead + 68 * inputs + 31 * outputs);
     }
 
-    const volumes = { exchange: [50, 100, 250, 500], processor: [1, 10, 20, 40] };
-
-    function businessRound(kind, n) {
-        if (!Object.hasOwn(volumes, kind) || !volumes[kind].includes(n)) throw new RangeError('Unknown workload');
-        const processor = kind === 'processor';
-        const wallets = processor ? n : 1;
-        const receipts = processor ? 20 * n : n;
-        const payouts = processor ? 2 * n : 4 * n / 5;
-        const received = receipts * (processor ? 100000 : 1000000);
-        const paid = payouts * (processor ? 850000 : 1125000);
-        const outputs = payouts + wallets;
-        const batches = wallets * vbytes(receipts / wallets, outputs / wallets);
-        const joined = vbytes(receipts + wallets, receipts + outputs);
-        const customerShare = receipts * (68 + 31);
+    function workload(deposits, mixFirst = false, reusePayjoins = false) {
+        if (![50, 100, 250, 500].includes(deposits)) throw new RangeError('Choose a deposit volume');
+        const withdrawals = deposits * 4 / 5;
+        const privacy = mixFirst ? deposits / 10 : 0;
+        const extra = deposits - withdrawals;
+        const row = (incoming, outgoing, both, size, mixes = privacy) => ({
+            incoming, outgoing, both, mixes,
+            tx: incoming + outgoing + both + mixes,
+            size: size + mixes * vbytes(10, 10)
+        });
+        function separate(recipientInputs) {
+            const singles = deposits + withdrawals - extra;
+            return singles * vbytes(1 + recipientInputs, 2) + extra * vbytes(2 + recipientInputs, 2);
+        }
         return {
-            wallets, receipts, payouts, received, paid, passed: Math.min(received, paid),
-            business: {
-                batch: { tx: wallets, inputs: receipts, outputs, size: batches },
-                joined: { tx: 1, inputs: wallets, outputs, size: joined - customerShare }
-            },
-            total: {
-                batch: { tx: receipts + wallets, inputs: 2 * receipts, outputs: 2 * receipts + outputs,
-                    size: receipts * vbytes(1, 2) + batches },
-                joined: { tx: 1, inputs: receipts + wallets, outputs: receipts + outputs, size: joined }
+            deposits, withdrawals, privacy,
+            rows: {
+                single: row(deposits, withdrawals, 0, separate(0)),
+                batch: row(deposits, 1, 0, deposits * vbytes(1, 2) + vbytes(deposits, withdrawals + 1)),
+                payjoin: reusePayjoins
+                    ? row(extra, 0, withdrawals, extra * vbytes(2, 2) + withdrawals * vbytes(2, 3))
+                    : row(deposits, withdrawals, 0, separate(1)),
+                joined: row(0, 0, 1, vbytes(deposits + 1, deposits + withdrawals + 1), 0)
             }
         };
     }
@@ -58,192 +57,153 @@
     }
 
     if (typeof module !== 'undefined') {
-        module.exports = { businessRound, settlement, vbytes };
+        module.exports = { workload, settlement, vbytes };
         return;
     }
 
     const get = id => document.getElementById(id);
     const set = (id, value) => get(id).textContent = value;
-    const format = value => value.toLocaleString('en-US', { maximumFractionDigits: 8 });
-    const btc = sats => format(sats / 1e8) + ' BTC';
-    const rate = get('rate');
+    const format = value => value.toLocaleString('en-US');
+    const mix = get('mix');
+    const piggyback = get('piggyback');
     const river = get('river');
-    let kind = 'exchange', volume = 3, method = 'joined', scope = 'business', round;
+    const maps = document.querySelectorAll('.map');
+    const colors = { incoming: '#86c3ff', outgoing: '#84f4d4', both: '#ffba79', mixes: '#c4a3ff' };
+    let market, deposits = 500, method = 'joined', unit = 'tx';
 
-    function price() {
-        const { batch, joined } = round[scope];
-        const diff = batch.size - joined.size;
-        const unit = rate.value + ' sat/vB';
-        set('rate-label', unit);
-        rate.style.setProperty('--pos', 100 * (rate.valueAsNumber - 1) / 99 + '%');
-        rate.setAttribute('aria-valuetext', rate.value + ' sats per virtual byte');
-        set('percent', (100 * diff / batch.size).toFixed(1) + '%');
-        set('saving', format(diff * rate.valueAsNumber) + ' sats');
-        set('difference', format(diff) + ' vB at ' + unit);
-        for (const [type, cost] of Object.entries(round[scope])) {
-            const row = document.querySelector('.cost-row.' + type);
-            row.querySelector('.tx-count').textContent = format(cost.tx);
-            const inputs = row.querySelector('.input-count');
-            inputs.textContent = format(cost.inputs);
-            inputs.toggleAttribute('data-one', cost.inputs === 1);
-            row.querySelector('.vbytes').textContent = format(cost.size) + ' vB';
-            row.querySelector('.mining-cost').textContent = format(cost.size * rate.valueAsNumber) + ' sats';
-            row.querySelector('.weight-track span').style.width = 100 * cost.size / batch.size + '%';
-        }
-    }
-
-    function compare() {
-        const { total, payouts, wallets, receipts } = round;
-        const owner = kind === 'exchange' ? 'exchange' : 'merchant';
-        set('vs', 'less in ' + (scope === 'total' ? 'total' : owner) + ' mining fees');
-        get('scope').querySelector('button').textContent = kind === 'exchange' ? 'Exchange fees' : 'Merchant fees';
-        if (scope === 'total') {
-            set('footprint', 'Including customers, ' + format(total.batch.tx) + ' transactions become one. ' +
-                'The CoinJoin still has ' + format(total.joined.inputs) + ' inputs and ' + format(total.joined.outputs) +
-                ' outputs, including customer change.');
-        } else {
-            const who = kind === 'exchange' ? 'The exchange signs' : wallets === 1 ? 'The merchant signs' : 'The merchants sign';
-            set('footprint', who + ' ' + (wallets === 1 ? 'one input' : wallets + ' inputs') +
-                ' instead of spending ' + receipts + ' individual coins. Recipients still get ' + payouts +
-                ' outputs and each business wallet keeps one balance output.');
-        }
-        price();
-    }
-
-    function renderFlow() {
-        const { receipts, received, paid, passed, wallets } = round;
-        const joined = method === 'joined';
-        const exchange = kind === 'exchange';
-        const retained = btc(received - paid);
-        const owner = exchange ? 'The exchange keeps ' : wallets === 1 ? 'The merchant keeps ' : 'The merchants keep ';
-        set('intermediate', joined ? 0 : receipts);
-        set('coin-label', exchange ? 'deposit coins to spend' : 'coins to spend again');
-        set('through-share', joined ? Math.round(100 * passed / received) + '% cut-through.' : receipts + ' intermediate coins.');
-        set('through-story', joined
-            ? btc(passed) + (exchange ? ' goes straight to customers. ' : ' goes straight to suppliers and contractors. ') +
-                owner + retained + ' before fees.'
-            : 'Each dot is a coin created by a customer payment and spent again in a later payout batch.');
-        river.closest('.flows').classList.toggle('batching', !joined);
-        if (!running || !visible) split = joined ? 0 : 1;
-        draw();
-    }
-
-    function update() {
-        const exchange = kind === 'exchange';
-        const levels = volumes[kind];
-        round = businessRound(kind, levels[volume]);
-        const { receipts, payouts, wallets, received, paid } = round;
-        const shops = wallets === 1 ? '1 merchant' : wallets + ' merchants';
-        set('scale-label', exchange ? 'Deposits' : 'Merchants');
-        get('scale').querySelectorAll('button').forEach((b, i) => b.textContent = levels[i]);
-        set('scenario', exchange ? 'One exchange · One round' : shops + ' · One round');
-        set('orders', receipts + (exchange ? ' deposits.' : ' sales.'));
-        set('payouts', payouts + (exchange ? ' withdrawals.' : ' payouts.'));
-        set('workload', exchange
-            ? 'Customers deposit ' + btc(received) + ' while others withdraw ' + btc(paid) +
-                '. Private payment credentials let the exchange fund withdrawals before the CoinJoin closes.'
-            : 'A payment processor coordinates ' + (wallets === 1 ? 'one merchant wallet' : wallets + ' merchant wallets') +
-                '. Each merchant takes 20 customer payments and pays a supplier and a contractor in the same CoinJoin.');
-        set('measurement', exchange
-            ? 'Each deposit averages 0.01 BTC and each withdrawal averages 0.01125 BTC. All ' + receipts +
-                ' customers pay interactively. Each withdrawal gets its own Bitcoin output.'
-            : 'Each merchant receives 20 interactive payments averaging 100,000 sats and makes two payouts averaging ' +
-                '850,000 sats. Each merchant signs for its own funds and retains 300,000 sats before fees.');
-        set('incoming', exchange ? 'Customer deposits' : 'Customer payments');
-        set('outgoing', exchange ? 'Withdrawals' : 'Merchant payouts');
-        set('received', btc(received));
-        set('paid', btc(paid));
-        set('net-amount', btc(received - paid));
-        prepare();
-        renderFlow();
-        compare();
-    }
-
-    const ctx = river.getContext('2d');
-    const motion = get('stream-motion');
-    const { sin, cos, PI } = Math;
-    let lanes = [], time = 0, last = 0, frame = 0, visible = false, running = !get('water').classList.contains('still');
-
-    let split = 0;
-
-    function prepare() {
-        lanes = [];
-        for (const [side, amount] of [[-1, round.receipts], [1, round.payouts]]) {
-            const count = Math.min(20, amount);
-            for (let i = 0; i < count; i++) {
-                lanes.push({ side, slot: (i + .5) / count, strength: .42 + Math.sqrt(amount / count) * .075,
-                    phase: i * 2.4 + side });
-            }
-        }
-        lanes.push({ side: 0, strength: .65, phase: 1 });
-    }
-
-    function coins(mid, center, width, height) {
-        const n = round.receipts;
-        const cols = Math.ceil(Math.sqrt(n * width / height));
-        const rows = Math.ceil(n / cols);
-        const step = Math.min(width / cols, height / rows, 17);
-        ctx.fillStyle = '#ffc081';
-        for (let i = 0; i < n; i++) {
-            const x = mid + (i % cols - (cols - 1) / 2) * step * split;
-            const y = center + (Math.floor(i / cols) - (rows - 1) / 2) * step * split;
-            ctx.globalAlpha = split * (.78 + .22 * sin(time * 2.5 - i * .12));
-            ctx.beginPath();
-            ctx.arc(x, y, step * .32 * split, 0, 2 * PI);
-            ctx.fill();
-        }
-    }
-
-    function draw() {
-        if (!ctx || !river.clientWidth || !round) return;
-        const w = river.clientWidth, h = river.clientHeight, mid = w / 2;
-        const width = Math.min(w * .32, 208), height = h * .48;
-        const reach = mid - 5, gap = split * (width / 2 + 8);
-        const center = h * .38;
+    function surface(canvas) {
+        const ctx = canvas.getContext('2d');
+        if (!ctx || !canvas.clientWidth) return;
         const scale = Math.min(2, devicePixelRatio || 1);
-        if (river.width !== Math.round(w * scale) || river.height !== Math.round(h * scale)) {
-            river.width = Math.round(w * scale);
-            river.height = Math.round(h * scale);
+        const width = Math.round(canvas.clientWidth * scale);
+        const height = Math.round(canvas.clientHeight * scale);
+        if (canvas.width !== width || canvas.height !== height) {
+            canvas.width = width;
+            canvas.height = height;
         }
         ctx.setTransform(scale, 0, 0, scale, 0, 0);
-        ctx.clearRect(0, 0, w, h);
+        ctx.clearRect(0, 0, canvas.clientWidth, canvas.clientHeight);
+        return ctx;
+    }
+
+    function drawMaps() {
+        for (const canvas of maps) {
+            const ctx = surface(canvas);
+            if (!ctx) continue;
+            const row = market.rows[canvas.closest('article').dataset.route];
+            const step = Math.min(canvas.clientWidth / 95, canvas.clientHeight / 10);
+            const size = Math.max(2, step * .72);
+            const top = (canvas.clientHeight - step * 10) / 2;
+            let index = 0;
+            for (const key of ['mixes', 'incoming', 'outgoing', 'both']) {
+                ctx.fillStyle = colors[key];
+                for (let i = 0; i < row[key]; i++, index++) {
+                    const x = Math.floor(index / 10) * step;
+                    const y = top + index % 10 * step;
+                    ctx.fillRect(x, y, size, size);
+                }
+            }
+        }
+    }
+
+    const payjoinStory = get('pair-story').textContent;
+    function update() {
+        market = workload(deposits, mix.checked, piggyback.checked);
+        const { withdrawals, privacy, rows } = market;
+        const bySize = unit === 'size';
+        get('routes').classList.toggle('by-size', bySize);
+        get('unit-note').hidden = !bySize;
+        document.querySelector('.key').hidden = bySize;
+        set('orders', deposits + ' deposits.');
+        set('payouts', withdrawals + ' withdrawals.');
+        set('batch-story', deposits + ' deposits arrive separately. The exchange pays all ' + withdrawals + ' withdrawals in one batch.');
+        set('pair-story', piggyback.checked
+            ? withdrawals + ' deposits now include a withdrawal. The exchange still signs a separate Payjoin with each depositor.'
+            : payjoinStory);
+        set('shape', (deposits + 1) + ' inputs · ' + (deposits + withdrawals + 1) + ' outputs');
+        get('mix-note').hidden = get('mix-key').hidden = !mix.checked;
+        set('mix-note', 'Groups of 10 customers mix their coins before depositing. This adds ' + privacy +
+            ' separate CoinJoins to the first three methods. Kompaktor combines mixing and payments in the same round.');
+        const pairs = deposits - withdrawals;
+        set('measurement', 'Each deposit spends one coin and returns change. For ' + withdrawals + ' separate withdrawals, ' +
+            (withdrawals - pairs) + ' spend one deposit each and ' + pairs +
+            ' spend two. Each withdrawal sends change back to the exchange. A batch returns change only once.');
+        const largest = Math.max(...Object.values(rows).map(r => r.size));
+        for (const [type, row] of Object.entries(rows)) {
+            const article = document.querySelector('[data-route="' + type + '"]');
+            const label = row.tx === 1 ? 'transaction' : 'transactions';
+            article.querySelector('.count strong').textContent = format(row[unit]);
+            article.querySelector('.count span').textContent = bySize ? 'vB' : label;
+            article.querySelector('.count small').textContent = bySize ? format(row.tx) + ' ' + label : format(row.size) + ' vB';
+            article.querySelector('.size-track div').style.width = 100 * row.size / largest + '%';
+        }
+        set('reduction', (rows.single.tx - rows.joined.tx) + ' fewer transactions');
+        const saving = (100 * (1 - rows.joined.size / rows.single.size)).toFixed(1);
+        set('saving', 'and ' + saving + '% less block space than separate payments' + (privacy ? ' with a separate mix.' : '.'));
+        drawMaps();
+    }
+
+    const motion = get('stream-motion');
+    const { sin, cos, PI } = Math;
+    let time = 0, last = 0, frame = 0, split = 0, visible = false, running = !get('water').classList.contains('still');
+
+    function draw() {
+        const ctx = surface(river);
+        if (!ctx) return;
+        const w = river.clientWidth, h = river.clientHeight, mid = h / 2;
+        const radius = Math.min(17, w * .056);
         ctx.globalCompositeOperation = 'lighter';
         ctx.lineCap = 'round';
-        if (split) coins(mid, center, width, height);
-        for (const { side, slot, strength, phase } of lanes) {
-            const color = side < 0 ? '#65baff' : side > 0 ? '#56efc2' : '#ffae57';
-            const count = side ? 72 : 54;
-            const path = [];
-            for (let i = 0; i <= count; i++) {
-                const f = i / count, u = side < 0 ? 1 - f : f;
-                const ease = u * u * (3 - 2 * u);
-                const wave = sin(PI * u) * sin(10 * u + phase + time * .84);
-                const x = side ? mid + side * (gap + (reach - gap) * u) : mid + wave * (6 - 4 * split);
-                const start = center + split * (side ? (slot - .5) * height : height / 2 + 6);
-                const y = side ? start + (h * slot - start) * ease + h * wave * .037 : start + (h - 60 - start) * u;
-                path.push([x, y]);
+        for (const side of [-1, 1]) {
+            const count = side < 0 ? 12 : 8;
+            const color = side < 0 ? colors.incoming : colors.outgoing;
+            ctx.fillStyle = ctx.strokeStyle = color;
+            for (let lane = 0; lane < count; lane++) {
+                const group = lane < count / 2 ? -1 : 1;
+                const band = lane % (count / 2) / (count / 2 - 1) - .5;
+                const phase = lane * 2.4 + group;
+                const path = [];
+                ctx.beginPath();
+                for (let i = 0; i <= 80; i++) {
+                    const t = i / 80, u = side < 0 ? 1 - t : t;
+                    const ease = u * u * (3 - 2 * u), swell = sin(PI * u);
+                    const x = w * .47 + side * (radius * split + u * (w * (side < 0 ? .47 : .53) - radius * split - 5));
+                    const fork = split * (1 - ease) * .19 + (side < 0 ? ease * .25 : 0);
+                    const wave = band * .18 + sin(phase + 7 * u + time * .8) * .038 + cos(phase + time + u * 4) * .021;
+                    const y = mid + h * group * fork + Math.min(h, w * .68) * swell * wave;
+                    ctx.lineTo(x, y);
+                    path.push([x, y]);
+                }
+                for (const [alpha, weight] of [[.035, 19], [.1, 6], [.42, 1]]) {
+                    ctx.globalAlpha = alpha;
+                    ctx.lineWidth = weight;
+                    ctx.stroke();
+                }
+                ctx.globalAlpha = .86;
+                for (let i = 0; i < (side < 0 ? 100 : 150); i++) {
+                    const t = (i * .618 + time * (.29 + .06 * sin(i * 4.77))) % 1;
+                    const j = Math.floor(t * 80), part = t * 80 - j;
+                    const [x, y] = path[j], [nextX, nextY] = path[j + 1];
+                    const jitter = 4 * sin(t * PI) * sin(i * 43 + phase + time);
+                    ctx.fillRect(x + part * (nextX - x), y + part * (nextY - y) + jitter, i % 6 ? 1.5 : 3.2, 1.1);
+                }
             }
-            ctx.beginPath();
-            for (const [x, y] of path) ctx.lineTo(x, y);
-            ctx.strokeStyle = ctx.fillStyle = color;
-            for (const [alpha, weight] of [[.055, 13], [.13, 5], [.66, .95]]) {
-                ctx.globalAlpha = alpha;
-                ctx.lineWidth = (.45 + strength) * weight;
+        }
+        ctx.globalCompositeOperation = 'source-over';
+        if (split) {
+            for (const group of [-1, 1]) {
+                ctx.beginPath();
+                ctx.arc(w * .47, mid + group * split * h * .19, radius * split, 0, 2 * PI);
+                ctx.fillStyle = '#35271c';
+                ctx.fill();
+                ctx.strokeStyle = ctx.fillStyle = colors.both;
+                ctx.lineWidth = 1.5;
                 ctx.stroke();
+                ctx.textAlign = 'center';
+                ctx.textBaseline = 'middle';
+                ctx.font = 'bold ' + radius * 1.18 * split + 'px sans-serif';
+                ctx.fillText('₿', w * .47, mid + group * split * h * .19);
             }
-            ctx.globalAlpha = .85;
-            for (let p = 0; p < (side ? 82 : 68) * strength; p++) {
-                const f = (p * .618 + time * (.29 + .06 * sin(p * 4.77))) % 1;
-                const i = f * count | 0, t = f * count - i;
-                const [a, b] = path[i], [c, d] = path[i + 1];
-                const off = (3 + 2.8 * cos(p)) * sin(p * 133 + phase + time * 1.4) * sin(f * PI);
-                const x = a + t * (c - a), y = b + t * (d - b);
-                ctx.fillRect(x + (side ? 0 : off), y + (side ? off : 0), p % 6 ? 1.5 : 3.2, 1.22);
-            }
-            const [x, y] = path[side < 0 ? 0 : count];
-            ctx.beginPath();
-            ctx.arc(x, y, 2.8, 0, 2 * PI);
-            ctx.fill();
         }
         ctx.globalAlpha = 1;
     }
@@ -251,7 +211,7 @@
     function tick(now) {
         const dt = last ? Math.min(.08, (now - last) / 1000) : 0;
         time += dt;
-        const target = method === 'batch' ? 1 : 0;
+        const target = method === 'separate' ? 1 : 0;
         split += (target - split) * (1 - Math.exp(-dt * 10));
         if (Math.abs(target - split) < .001) split = target;
         last = now;
@@ -266,7 +226,7 @@
         motion.querySelector('use').setAttribute('href', running ? '#pause' : '#play');
         if (running && visible && !document.hidden) frame = requestAnimationFrame(tick);
         else {
-            split = method === 'batch' ? 1 : 0;
+            split = method === 'separate' ? 1 : 0;
             draw();
         }
     }
@@ -279,18 +239,27 @@
 
     function bind(id, change) {
         const buttons = get(id).querySelectorAll('button');
-        buttons.forEach((button, i) => button.onclick = () => {
+        buttons.forEach(button => button.onclick = () => {
             buttons.forEach(b => b.setAttribute('aria-pressed', b === button));
-            change(button.value, i);
+            change(button.value || button.textContent);
         });
     }
 
-    bind('business', value => { kind = value; update(); });
-    bind('scale', (_, index) => { volume = index; update(); });
-    bind('method', value => { method = value; renderFlow(); });
-    bind('scope', value => { scope = value; compare(); });
-    rate.oninput = price;
-    document.querySelectorAll('.cost-controls, .flow-controls, .payment-river').forEach(el => el.hidden = false);
+    const joinedStory = get('flow-story').textContent;
+    bind('scale', value => { deposits = Number(value); update(); });
+    bind('unit', value => { unit = value; update(); });
+    bind('method', value => {
+        method = value;
+        const joined = method === 'joined';
+        set('flow-count', joined ? '1 transaction' : '3 transactions');
+        set('flow-story', joined ? joinedStory :
+            'Each deposit creates a coin for the exchange. It spends both coins in a third transaction to pay the withdrawal.');
+        if (!running || !visible) split = joined ? 0 : 1;
+        draw();
+    });
+    mix.onchange = piggyback.onchange = update;
+    document.querySelectorAll('.controls, .measure, .map, .one-tx, .route-label label, .flow-controls, .funds').forEach(el => el.hidden = false);
     update();
+    new ResizeObserver(drawMaps).observe(maps[0]);
     schedule();
 })();
