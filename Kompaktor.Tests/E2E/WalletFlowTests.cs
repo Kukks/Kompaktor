@@ -19,7 +19,9 @@ public class WalletFlowTests
         Assert.Equal(0, empty.GetProperty("matchedSats").GetInt64());
 
         (await client.PostAsJsonAsync("/api/wallet/create", new { Passphrase = "pw" })).EnsureSuccessStatusCode();
-        var a = new string('a', 64);
+        var frozenId = await WalletLifecycleE2ETests.SeedUtxoAsync(factory, client, 17_000, 0xEE, confirmations: 0);
+        var mixedId = await WalletLifecycleE2ETests.SeedUtxoAsync(factory, client, 15_000, 0xAA, confirmations: 0);
+        string a;
         var b = new string('b', 64);
         var c = new string('c', 64);
         var d = new string('d', 64);
@@ -27,7 +29,11 @@ public class WalletFlowTests
         {
             var db = scope.ServiceProvider.GetRequiredService<WalletDbContext>();
             var wallet = await db.Wallets.SingleAsync();
-            var address = await db.Addresses.FirstAsync();
+            var frozen = await db.Utxos.SingleAsync(u => u.Id == frozenId);
+            frozen.IsFrozen = true;
+            var mixed = await db.Utxos.Include(u => u.Address).SingleAsync(u => u.Id == mixedId);
+            mixed.IsCoinJoinOutput = true;
+            a = mixed.TxId;
             var now = DateTimeOffset.UtcNow;
             void Round(string tx, int inputs, int outputs, int hoursAgo, string status = "Completed")
             {
@@ -42,10 +48,10 @@ public class WalletFlowTests
                 record.Participations.Add(new CoinJoinParticipationEntity
                 {
                     Role = "Output",
-                    Utxo = new UtxoEntity
+                    Utxo = tx == a ? mixed : new UtxoEntity
                     {
-                        TxId = tx, Address = address, AmountSat = 15000,
-                        IsCoinJoinOutput = true, SpentByTxId = tx == a ? null : "spent"
+                        TxId = tx, Address = mixed.Address, AmountSat = 15000,
+                        IsCoinJoinOutput = true, SpentByTxId = "spent"
                     }
                 });
                 db.CoinJoinRecords.Add(record);
@@ -58,10 +64,6 @@ public class WalletFlowTests
                     Status = status, IsInteractive = interactive, AmountSat = amount, Destination = "private"
                 });
 
-            db.Utxos.Add(new UtxoEntity
-            {
-                TxId = new string('e', 64), Address = address, AmountSat = 17000, IsFrozen = true
-            });
             Round(a, 2, 2, 0);
             Round(b, 1, 2, 2);
             Round(c, 4, 1, 28);
@@ -82,6 +84,8 @@ public class WalletFlowTests
             Payment("unrelated", "Inbound", 10000);
             Payment("unrelated", "Outbound", 10000);
             await db.SaveChangesAsync();
+            await using var sync = new Kompaktor.Wallet.WalletSyncService(db, factory.Blockchain, NBitcoin.Network.RegTest);
+            await sync.FullSyncAsync(wallet.Id);
         }
 
         var flow = await client.GetFromJsonAsync<JsonElement>("/api/dashboard/flow");

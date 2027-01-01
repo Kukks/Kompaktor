@@ -3286,7 +3286,7 @@ public class WalletLifecycleE2ETests
     /// observed it. `tag` must be unique per call within a test — it determines
     /// the fake txid so that two seeded UTXOs don't collide.
     /// </summary>
-    private static async Task<int> SeedUtxoAsync(
+    internal static async Task<int> SeedUtxoAsync(
         KompaktorWebFactory factory, HttpClient client, long amountSat, byte tag, int confirmations = 1)
     {
         var receive = await client.GetFromJsonAsync<JsonElement>("/api/wallet/receive-address");
